@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+*.pftrace
+*.csv
+!examples/**/*.csv
+swdscope_design_manual.md
