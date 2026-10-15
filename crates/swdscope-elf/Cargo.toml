@@ -1,0 +1,15 @@
+[package]
+name = "swdscope-elf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+swdscope-core.workspace = true
+object.workspace = true
+gimli.workspace = true
+notify.workspace = true
+crossbeam-channel.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
