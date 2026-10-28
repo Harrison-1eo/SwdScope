@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/swdscope-core",
     "crates/swdscope-elf",
+    "crates/swdscope-transport",
 ]
 
 [workspace.package]
