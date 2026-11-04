@@ -1,0 +1,10 @@
+[package]
+name = "swdscope-timeseries"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+swdscope-core.workspace = true
+rustfft.workspace = true
+serde.workspace = true
