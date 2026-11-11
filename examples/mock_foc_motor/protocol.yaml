@@ -1,0 +1,24 @@
+transport:
+  type: uart
+  baudrate: 2000000
+framing:
+  mode: magic_header
+  sync_bytes: [0xAA, 0x55]
+  endian: little
+  crc:
+    algorithm: crc16_ccitt
+    offset_from_end: 2
+fields:
+  - name: timestamp_us
+    type: u32
+    role: device_timestamp
+  - name: motor_iq
+    type: i16
+    scale: 0.001
+    unit: "A"
+  - name: bus_voltage
+    type: u16
+    scale: 0.01
+    unit: "V"
+  - name: fault_flags
+    type: u8
