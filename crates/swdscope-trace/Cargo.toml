@@ -1,0 +1,9 @@
+[package]
+name = "swdscope-trace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+swdscope-core.workspace = true
+prost.workspace = true

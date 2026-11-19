@@ -6,6 +6,7 @@ members = [
     "crates/swdscope-transport",
     "crates/swdscope-timeseries",
     "crates/swdscope-protocol",
+    "crates/swdscope-trace",
 ]
 
 [workspace.package]
