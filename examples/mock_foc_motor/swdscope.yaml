@@ -1,0 +1,63 @@
+name: "Virtual FOC Motor & PID Demo"
+transport:
+  kind: mock_foc_motor
+elf_path: "examples/mock_foc_motor/foc_motor.elf"
+elf_auto_reload: true
+poll_rate_hz: 2000
+max_coalesce_gap_bytes: 64
+max_coalesce_chunk_bytes: 1024
+channels:
+  - canonical_path: "g_motor_ctrl.foc[0].i_q"
+    alias: "Iq (Torque Current)"
+    visible: true
+    color: [0, 224, 150]
+    unit: "A"
+  - canonical_path: "g_motor_ctrl.foc[0].target_iq"
+    alias: "Iq Target"
+    visible: true
+    color: [255, 196, 61]
+    unit: "A"
+    tune_min: 0.0
+    tune_max: 8.0
+    tune_step: 0.1
+  - canonical_path: "g_motor_ctrl.foc[0].i_d"
+    alias: "Id (Flux Current)"
+    visible: true
+    color: [56, 189, 248]
+    unit: "A"
+  - canonical_path: "g_motor_ctrl.iq_pid.kp"
+    alias: "PID Kp"
+    visible: false
+    color: [244, 114, 182]
+    tune_min: 0.05
+    tune_max: 6.0
+    tune_step: 0.05
+  - canonical_path: "g_motor_ctrl.iq_pid.ki"
+    alias: "PID Ki"
+    visible: false
+    color: [167, 139, 250]
+    tune_min: 0.0
+    tune_max: 80.0
+    tune_step: 0.5
+  - canonical_path: "g_motor_ctrl.iq_pid.kd"
+    alias: "PID Kd"
+    visible: false
+    color: [251, 146, 60]
+    tune_min: 0.0
+    tune_max: 0.25
+    tune_step: 0.005
+  - canonical_path: "g_motor_ctrl.state"
+    alias: "Motor State"
+    visible: false
+    color: [148, 163, 184]
+trigger:
+  enabled: false
+  mode: auto
+  condition: rising
+  source_path: "g_motor_ctrl.foc[0].i_q"
+  level: 3.5
+  window_band: 0.5
+  hysteresis: 0.05
+  pre_trigger_ratio: 0.2
+  window_seconds: 0.25
+  auto_timeout_ms: 150
