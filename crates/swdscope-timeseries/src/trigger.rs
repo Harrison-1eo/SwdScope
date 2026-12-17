@@ -79,6 +79,19 @@ impl TriggerEngine {
         &self.config
     }
 
+    pub fn source_id(&self) -> Option<VariableId> {
+        self.source_id
+    }
+
+    /// Purges one channel from the in-progress window and frozen snapshot, e.g. when a
+    /// watched variable is removed, without disturbing other channels' capture state.
+    pub fn remove_channel(&mut self, id: VariableId) {
+        self.window_channels.remove(&id);
+        if let Some(snapshot) = self.latest_snapshot.as_mut() {
+            snapshot.channels.remove(&id);
+        }
+    }
+
     pub fn latest_snapshot(&self) -> Option<&TriggerSnapshot> {
         self.latest_snapshot.as_ref()
     }
@@ -98,6 +111,9 @@ impl TriggerEngine {
         self.trigger_time_s = None;
         self.prev_source_val = None;
         self.armed_edge_ready = false;
+        // A re-arm starts a new acquisition; the previous frozen capture must never be
+        // reported as the current snapshot while ARMED/PRE-FILL/WAIT-TRIG.
+        self.latest_snapshot = None;
     }
 
     /// Processes an incoming `SampleBatch` through the trigger FSM.
@@ -152,15 +168,28 @@ impl TriggerEngine {
 
         match self.state {
             TriggerState::PreFilling => {
-                if let Some(v) = src_val {
-                    self.update_hysteresis_arm(v);
-                    self.prev_source_val = Some(v);
-                }
-                if let Some(ws) = self.window_start_s
-                    && (t - ws) >= pre_duration
-                {
+                let prefill_done = self
+                    .window_start_s
+                    .is_some_and(|ws| (t - ws) >= pre_duration);
+                if prefill_done {
                     self.state = TriggerState::WaitingTrigger;
                     self.wait_start_s = Some(t);
+                    // Evaluate the trigger condition on the transition batch too; otherwise
+                    // a threshold crossing on this exact sample would only update `prev`
+                    // and be lost forever in Normal/Single mode.
+                    if let Some(v) = src_val {
+                        if self.check_trigger_condition(v) {
+                            self.trigger_time_s = Some(t);
+                            self.state = TriggerState::PostFilling;
+                            self.prev_source_val = Some(v);
+                            return false;
+                        }
+                        self.update_hysteresis_arm(v);
+                        self.prev_source_val = Some(v);
+                    }
+                } else if let Some(v) = src_val {
+                    self.update_hysteresis_arm(v);
+                    self.prev_source_val = Some(v);
                 }
                 false
             }
@@ -242,7 +271,15 @@ impl TriggerEngine {
                 }
             }
             TriggerCondition::WindowExit => {
-                if (val - lvl).abs() < (band - hyst).max(0.0) {
+                // If hysteresis is configured >= window_band, fall back to half the band so
+                // the state machine can still arm instead of staying dead forever.
+                let arm_band = (band - hyst).max(0.0);
+                let arm_band = if arm_band == 0.0 && band > 0.0 {
+                    band * 0.5
+                } else {
+                    arm_band
+                };
+                if (val - lvl).abs() <= arm_band {
                     self.armed_edge_ready = true;
                 }
             }
@@ -343,6 +380,10 @@ mod tests {
         // Re-arming resets Frozen -> Armed
         eng.rearm();
         assert_eq!(eng.state(), TriggerState::Armed);
+        assert!(
+            eng.latest_snapshot().is_none(),
+            "re-arm must clear the previous snapshot"
+        );
     }
 
     #[test]
@@ -365,5 +406,82 @@ mod tests {
             eng.process_batch(&batch(t, 1.0));
         }
         assert_eq!(eng.state(), TriggerState::AutoRoll);
+    }
+
+    #[test]
+    fn trigger_on_prefill_completion_batch_is_not_lost() {
+        let cfg = TriggerConfig {
+            enabled: true,
+            mode: TriggerMode::Single,
+            condition: TriggerCondition::Rising,
+            source_path: Some("iq".into()),
+            level: 3.0,
+            window_band: 0.5,
+            hysteresis: 0.1,
+            pre_trigger_ratio: 0.5,
+            window_seconds: 0.02, // 10ms pre, 10ms post
+            auto_timeout_ms: 100,
+        };
+        let mut eng = TriggerEngine::new(cfg, Some(VariableId(0)));
+        // t=0 arms the rising edge; t=11ms is the exact batch that leaves PreFilling.
+        assert!(!eng.process_batch(&batch(0.0, 1.0)));
+        assert!(!eng.process_batch(&batch(0.011, 5.0)));
+        let mut latched = false;
+        for i in 12..40 {
+            latched |= eng.process_batch(&batch(i as f64 * 0.001, 5.0));
+        }
+        assert!(latched, "trigger crossing on boundary batch must latch");
+        let snap = eng.latest_snapshot().unwrap();
+        assert!((snap.trigger_time_s - 0.011).abs() < 1e-9);
+    }
+
+    #[test]
+    fn window_exit_arms_and_latches_even_when_hysteresis_exceeds_band() {
+        let cfg = TriggerConfig {
+            enabled: true,
+            mode: TriggerMode::Single,
+            condition: TriggerCondition::WindowExit,
+            source_path: Some("iq".into()),
+            level: 5.0,
+            window_band: 0.2,
+            hysteresis: 1.0, // intentionally larger than band
+            pre_trigger_ratio: 0.2,
+            window_seconds: 0.05,
+            auto_timeout_ms: 100,
+        };
+        let mut eng = TriggerEngine::new(cfg, Some(VariableId(0)));
+        let mut latched = false;
+        for i in 0..100 {
+            let t = i as f64 * 0.001;
+            let y = if i < 12 { 5.0 } else { 5.5 };
+            latched |= eng.process_batch(&batch(t, y));
+        }
+        assert!(
+            latched,
+            "WindowExit should latch after arming inside the band"
+        );
+    }
+
+    #[test]
+    fn remove_channel_purges_window_and_latest_snapshot() {
+        let mut eng = TriggerEngine::new(TriggerConfig::default(), Some(VariableId(0)));
+        let id = VariableId(1);
+        eng.window_channels.insert(id, VecDeque::from([(0.0, 1.0)]));
+        let mut channels = HashMap::new();
+        channels.insert(id, vec![[0.0, 1.0]]);
+        eng.latest_snapshot = Some(TriggerSnapshot {
+            trigger_time_s: 0.0,
+            capture_seq: 1,
+            channels,
+        });
+        eng.remove_channel(id);
+        assert!(!eng.window_channels.contains_key(&id));
+        assert!(
+            !eng.latest_snapshot
+                .as_ref()
+                .unwrap()
+                .channels
+                .contains_key(&id)
+        );
     }
 }

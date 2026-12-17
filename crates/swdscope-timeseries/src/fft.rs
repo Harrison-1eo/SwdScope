@@ -85,6 +85,9 @@ pub fn compute_fft_spectrum(
     if span <= 1e-9 || !span.is_finite() {
         return None;
     }
+    if t_slice.iter().any(|t| !t.is_finite()) || y_slice.iter().any(|y| !y.is_finite()) {
+        return None;
+    }
     let sample_rate_hz = ((n - 1) as f64) / span;
 
     let mean = if remove_dc {
@@ -109,18 +112,19 @@ pub fn compute_fft_spectrum(
     let fft = CACHED_FFT_PLANNER.with(|planner| planner.borrow_mut().plan_fft_forward(n));
     fft.process(&mut buffer);
 
+    // Real-signal one-sided spectrum: include DC and the Nyquist bin (0..=n/2).
     let half = n / 2;
     let bin_hz = sample_rate_hz / (n as f64);
-    let mut freqs_hz = Vec::with_capacity(half);
-    let mut magnitudes = Vec::with_capacity(half);
-    let mut magnitudes_db = Vec::with_capacity(half);
+    let mut freqs_hz = Vec::with_capacity(half + 1);
+    let mut magnitudes = Vec::with_capacity(half + 1);
+    let mut magnitudes_db = Vec::with_capacity(half + 1);
 
     let mut peak_freq_hz = 0.0;
     let mut peak_magnitude = 0.0;
 
-    for (k, c) in buffer.iter().take(half).enumerate() {
+    for (k, c) in buffer.iter().take(half + 1).enumerate() {
         let f = k as f64 * bin_hz;
-        let mag = if k == 0 {
+        let mag = if k == 0 || (n.is_multiple_of(2) && k == half) {
             c.norm() * (norm * 0.5)
         } else {
             c.norm() * norm
@@ -169,6 +173,29 @@ mod tests {
             (spec.peak_magnitude - 1.2).abs() < 0.15,
             "expected amplitude ~1.2, got {}",
             spec.peak_magnitude
+        );
+    }
+
+    #[test]
+    fn fft_rejects_non_finite_samples_and_keeps_nyquist_bin() {
+        let fs = 16.0;
+        let ts: Vec<f64> = (0..16).map(|i| i as f64 / fs).collect();
+        let mut ys: Vec<f64> = (0..16)
+            .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        let spec = compute_fft_spectrum(&ts, &ys, WindowFunction::Rectangular, false).unwrap();
+        assert_eq!(spec.freqs_hz.len(), 9, "DC..=Nyquist bins must be present");
+        assert!((spec.freqs_hz[8] - 8.0).abs() < 1e-9);
+        assert!((spec.peak_freq_hz - 8.0).abs() < 1e-9);
+        assert!(
+            (spec.magnitudes[8] - 1.0).abs() < 1e-9,
+            "Nyquist bin must not be doubled: {}",
+            spec.magnitudes[8]
+        );
+        ys[3] = f64::NAN;
+        assert!(
+            compute_fft_spectrum(&ts, &ys, WindowFunction::Rectangular, false).is_none(),
+            "non-finite input must not produce a NaN spectrum"
         );
     }
 }

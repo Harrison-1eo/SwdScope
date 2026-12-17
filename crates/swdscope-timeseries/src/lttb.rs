@@ -14,10 +14,19 @@ pub fn lttb_downsample_buffer(
 ) -> Vec<[f64; 2]> {
     let (lo, hi) = buf.range_indices(t_start, t_end);
     let n = hi.saturating_sub(lo);
-    if n == 0 {
+    if n == 0 || max_points == 0 {
         return Vec::new();
     }
-    let threshold = max_points.max(3);
+    if max_points < 3 {
+        let first = buf.get_unchecked_logical(lo);
+        let last = buf.get_unchecked_logical(hi - 1);
+        return if max_points == 1 || n == 1 {
+            vec![[last.0, last.1]]
+        } else {
+            vec![[first.0, first.1], [last.0, last.1]]
+        };
+    }
+    let threshold = max_points;
     if n <= threshold {
         let mut out = Vec::with_capacity(n);
         for i in lo..hi {
@@ -84,10 +93,17 @@ pub fn lttb_downsample_buffer(
 /// LTTB downsampling on plain slices `(ts, ys)`.
 pub fn lttb_downsample_slices(ts: &[f64], ys: &[f64], max_points: usize) -> Vec<[f64; 2]> {
     let n = ts.len().min(ys.len());
-    if n == 0 {
+    if n == 0 || max_points == 0 {
         return Vec::new();
     }
-    let threshold = max_points.max(3);
+    if max_points < 3 {
+        return if max_points == 1 || n == 1 {
+            vec![[ts[n - 1], ys[n - 1]]]
+        } else {
+            vec![[ts[0], ys[0]], [ts[n - 1], ys[n - 1]]]
+        };
+    }
+    let threshold = max_points;
     if n <= threshold {
         return (0..n).map(|i| [ts[i], ys[i]]).collect();
     }
@@ -164,5 +180,25 @@ mod tests {
             (max_y - 12.75).abs() < 1e-9,
             "LTTB must preserve single-sample glitch spike, got max={max_y}"
         );
+    }
+
+    #[test]
+    fn lttb_never_exceeds_small_max_points() {
+        let ts: Vec<f64> = (0..100).map(|i| i as f64 * 0.01).collect();
+        let ys: Vec<f64> = ts.iter().map(|t| t.sin()).collect();
+        assert!(lttb_downsample_slices(&ts, &ys, 0).is_empty());
+        for max_points in 1..=8 {
+            let out = lttb_downsample_slices(&ts, &ys, max_points);
+            assert!(
+                out.len() <= max_points,
+                "max_points={max_points}, got {}",
+                out.len()
+            );
+            assert!(!out.is_empty());
+        }
+        let two = lttb_downsample_slices(&ts, &ys, 2);
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0], [ts[0], ys[0]]);
+        assert_eq!(two[1], [ts[99], ys[99]]);
     }
 }

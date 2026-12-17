@@ -4,8 +4,11 @@ use std::path::Path;
 
 use swdscope_core::{Result, SampleBatch, ScalarValue, VariableId};
 
-/// Default per-channel SoA ring buffer capacity (2^19 = 524,288 samples ≈ 8 MB/channel).
-pub const DEFAULT_CHANNEL_CAPACITY: usize = 1 << 19;
+/// Default per-channel SoA ring buffer capacity (2^17 = 131,072 samples ≈ 2 MB/channel).
+pub const DEFAULT_CHANNEL_CAPACITY: usize = 1 << 17;
+
+/// Per-channel ring buffer capacity for dynamically discovered text/binary channels.
+pub const DYNAMIC_CHANNEL_CAPACITY: usize = 1 << 16;
 
 /// Maximum standard per-channel capacity matching design manual (2^21 = 2,097,152 samples = 32 MB/channel).
 pub const MAX_CHANNEL_CAPACITY: usize = 1 << 21;
@@ -18,6 +21,9 @@ pub struct ChannelBuffer {
     mask: usize,
     write_pos: usize,
     len: usize,
+    /// Constant offset added to incoming timestamps after a backwards jump/device reset,
+    /// preserving the true relative spacing of all subsequent samples.
+    time_bias: f64,
 }
 
 impl ChannelBuffer {
@@ -31,6 +37,7 @@ impl ChannelBuffer {
             mask: cap - 1,
             write_pos: 0,
             len: 0,
+            time_bias: 0.0,
         }
     }
 
@@ -56,13 +63,33 @@ impl ChannelBuffer {
     pub fn clear(&mut self) {
         self.write_pos = 0;
         self.len = 0;
+        self.time_bias = 0.0;
     }
 
     /// O(1) allocation-free sample append.
     #[inline]
     pub fn push(&mut self, timestamp_s: f64, value: f64) {
+        // Binary search, LTTB buckets, interpolation and FFT all require a non-decreasing
+        // time axis. A backwards jump (device timer reset / host clock step) is rebased by
+        // a constant per-channel bias so subsequent real-time spacing is preserved; only
+        // exact duplicates receive a tiny epsilon bump.
+        let last = self.latest().map(|(t, _)| t);
+        let mut mapped = if timestamp_s.is_finite() {
+            timestamp_s + self.time_bias
+        } else {
+            f64::NAN
+        };
+        if !mapped.is_finite() {
+            mapped = last.map(|t| t + 1e-6).unwrap_or(0.0);
+        } else if let Some(last_t) = last
+            && mapped <= last_t
+        {
+            let shift = last_t + 1e-6 - mapped;
+            self.time_bias += shift;
+            mapped += shift;
+        }
         let idx = self.write_pos & self.mask;
-        self.timestamps[idx] = timestamp_s;
+        self.timestamps[idx] = mapped;
         self.values[idx] = value;
         self.write_pos = self.write_pos.wrapping_add(1);
         if self.len < self.capacity {
@@ -233,25 +260,42 @@ impl TimeSeriesStore {
     }
 
     pub fn ingest_batch(&mut self, batch: &SampleBatch) {
-        self.latest_time_s = self.latest_time_s.max(batch.timestamp_s);
+        let mut actual_latest = batch.timestamp_s;
         for pt in &batch.samples {
+            let cap = self.channel_capacity;
             let buf = self
                 .buffers
                 .entry(pt.var_id)
-                .or_insert_with(|| ChannelBuffer::with_capacity(self.channel_capacity));
+                .or_insert_with(|| ChannelBuffer::with_capacity(cap));
             buf.push(batch.timestamp_s, pt.value);
+            actual_latest =
+                actual_latest.max(buf.latest().map(|(t, _)| t).unwrap_or(batch.timestamp_s));
             self.latest_raw.insert(pt.var_id, pt.raw);
         }
+        self.latest_time_s = self.latest_time_s.max(actual_latest);
     }
 
     pub fn push_scalar(&mut self, id: VariableId, timestamp_s: f64, value: f64) {
-        self.latest_time_s = self.latest_time_s.max(timestamp_s);
+        let _ = self.push_scalar_with_capacity(id, timestamp_s, value, self.channel_capacity);
+    }
+
+    pub fn push_scalar_with_capacity(
+        &mut self,
+        id: VariableId,
+        timestamp_s: f64,
+        value: f64,
+        capacity: usize,
+    ) -> f64 {
+        let cap = capacity.max(64);
         let buf = self
             .buffers
             .entry(id)
-            .or_insert_with(|| ChannelBuffer::with_capacity(self.channel_capacity));
+            .or_insert_with(|| ChannelBuffer::with_capacity(cap));
         buf.push(timestamp_s, value);
+        let actual_t = buf.latest().map(|(t, _)| t).unwrap_or(timestamp_s);
+        self.latest_time_s = self.latest_time_s.max(actual_t);
         self.latest_raw.insert(id, ScalarValue::Float(value));
+        actual_t
     }
 
     pub fn channel(&self, id: VariableId) -> Option<&ChannelBuffer> {
@@ -260,6 +304,11 @@ impl TimeSeriesStore {
 
     pub fn latest_raw(&self, id: VariableId) -> Option<ScalarValue> {
         self.latest_raw.get(&id).copied()
+    }
+
+    pub fn remove_channel(&mut self, id: VariableId) {
+        self.buffers.remove(&id);
+        self.latest_raw.remove(&id);
     }
 
     pub fn latest_time_s(&self) -> f64 {
@@ -284,16 +333,18 @@ impl TimeSeriesStore {
         let mut file = BufWriter::with_capacity(64 * 1024, std::fs::File::create(path)?);
         write!(file, "timestamp_s")?;
         for (_, name) in channels {
-            write!(file, ",{name}")?;
+            write!(file, ",{}", csv_escape_field(name))?;
         }
         writeln!(file)?;
 
-        let Some((first_id, _)) = channels.first() else {
+        let Some((first_id, _)) = channels
+            .iter()
+            .find(|(id, _)| self.buffers.get(id).is_some_and(|b| !b.is_empty()))
+        else {
+            file.flush()?;
             return Ok(0);
         };
-        let Some(ref_buf) = self.buffers.get(first_id) else {
-            return Ok(0);
-        };
+        let ref_buf = &self.buffers[first_id];
         let (lo, hi) = match time_range {
             Some((t0, t1)) => ref_buf.range_indices(t0, t1),
             None => (0, ref_buf.len()),
@@ -302,6 +353,11 @@ impl TimeSeriesStore {
         let mut rows = 0usize;
         for i in lo..hi {
             let (t, _) = ref_buf.get_unchecked_logical(i);
+            if let Some((t0, t1)) = time_range
+                && (t < t0 || t > t1)
+            {
+                continue;
+            }
             write!(file, "{t:.9}")?;
             for (cid, _) in channels {
                 if let Some(cb) = self.buffers.get(cid) {
@@ -319,6 +375,21 @@ impl TimeSeriesStore {
         }
         file.flush()?;
         Ok(rows)
+    }
+}
+
+fn csv_escape_field(field: &str) -> String {
+    let mut s = field.to_string();
+    if ['=', '+', '-', '@', '\t', '\r']
+        .iter()
+        .any(|c| s.starts_with(*c))
+    {
+        s.insert(0, '\'');
+    }
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s
     }
 }
 
@@ -349,5 +420,30 @@ mod tests {
 
         let interp = rb.sample_at_time(1.505).unwrap();
         assert!(interp.is_finite());
+    }
+
+    #[test]
+    fn backward_timestamp_jump_is_rebased_preserving_spacing() {
+        let mut rb = ChannelBuffer::with_capacity(64);
+        rb.push(100.0, 1.0);
+        rb.push(100.001, 2.0);
+        // Device timer reset / host clock step back by ~100 s.
+        rb.push(0.0, 3.0);
+        rb.push(0.001, 4.0);
+        rb.push(0.002, 5.0);
+        let (ts, _) = rb.extract_recent(rb.len());
+        assert_eq!(ts.len(), 5);
+        assert!(ts.windows(2).all(|w| w[1] > w[0]));
+        for pair in ts.windows(2).skip(2) {
+            assert!(
+                ((pair[1] - pair[0]) - 0.001).abs() < 1e-6,
+                "post-jump spacing collapsed: {ts:?}"
+            );
+        }
+        // Exact duplicates still advance by only a tiny epsilon.
+        rb.push(0.002, 6.0);
+        let (ts2, _) = rb.extract_recent(rb.len());
+        let last_gap = ts2[ts2.len() - 1] - ts2[ts2.len() - 2];
+        assert!((last_gap - 1e-6).abs() < 1e-9, "duplicate gap={last_gap}");
     }
 }
