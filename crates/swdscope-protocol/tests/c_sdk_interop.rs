@@ -13,6 +13,7 @@ fn c_target_sdk_header_frames_decode_bit_exact_in_rust() {
 
     let code = r#"
 #define SWDSCOPE_IMPLEMENTATION
+#define SWDSCOPE_USE_INTERNAL_RING
 #include "target-sdk/c/swdscope_target.h"
 #include <stdio.h>
 

@@ -7,9 +7,21 @@
  *
  * Quick start:
  *   #define SWDSCOPE_IMPLEMENTATION
- *   // Optional: #define SWDSCOPE_USE_SEGGER_RTT   (omits 4KB internal ring RAM!)
+ *   #define SWDSCOPE_USE_SEGGER_RTT   // REQUIRED transport (or define SWDSCOPE_WRITE_BYTES)
  *   // Optional: define SWDSCOPE_LOCK() / SWDSCOPE_UNLOCK() if called from multiple ISR priorities
  *   #include "swdscope_target.h"
+ *
+ * SEGGER RTT setup (once at startup):
+ *   static uint8_t rtt_up1[8192];
+ *   SEGGER_RTT_Init();
+ *   SEGGER_RTT_ConfigUpBuffer(SWDSCOPE_RTT_CHANNEL, "SwdScope", rtt_up1,
+ *                             sizeof(rtt_up1), SEGGER_RTT_MODE_NO_BLOCK_SKIP);
+ *
+ * Use SEGGER_RTT_MODE_NO_BLOCK_SKIP (not TRIM): the SDK drops an entire frame when the
+ * RTT buffer is temporarily full instead of leaving a truncated frame on the wire.
+ * The internal 4KB ring is only for offline tests and never reaches the host by itself:
+ * if you use it, drain `g_swdscope_ring` over SWD/RTT yourself. Define
+ * SWDSCOPE_USE_INTERNAL_RING explicitly for that case (or for unit tests).
  *
  *   // Inside 20kHz PWM ISR:
  *   SWDSCOPE_CAPTURE(dwt_micros(), i_a, i_b, angle_rad);
@@ -20,6 +32,11 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+
+#if !defined(SWDSCOPE_WRITE_BYTES) && !defined(SWDSCOPE_USE_SEGGER_RTT) && \
+    !defined(SWDSCOPE_USE_INTERNAL_RING)
+#error "SwdScope SDK needs a transport: define SWDSCOPE_USE_SEGGER_RTT (configure RTT Up-Channel 1 first), or define SWDSCOPE_WRITE_BYTES(ptr,len). For offline unit tests define SWDSCOPE_USE_INTERNAL_RING."
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -107,13 +124,13 @@ static inline void swdscope_put_f32_le(uint8_t *dst, float v) {
     swdscope_put_u32_le(dst, bits);
 }
 
-/* Override SWDSCOPE_WRITE_BYTES(ptr, len) or define SWDSCOPE_USE_SEGGER_RTT (omits internal ring RAM) */
+/* Transport selection: SEGGER RTT, custom SWDSCOPE_WRITE_BYTES, or explicit offline ring. */
 #ifndef SWDSCOPE_WRITE_BYTES
 #ifdef SWDSCOPE_USE_SEGGER_RTT
 #include "SEGGER_RTT.h"
 #define SWDSCOPE_WRITE_BYTES(ptr, len) \
     SEGGER_RTT_WriteNoLock(SWDSCOPE_RTT_CHANNEL, (ptr), (unsigned)(len))
-#else
+#elif defined(SWDSCOPE_USE_INTERNAL_RING)
 #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert((SWDSCOPE_RING_CAPACITY >= 64u) &&
                ((SWDSCOPE_RING_CAPACITY & (SWDSCOPE_RING_CAPACITY - 1u)) == 0u),
@@ -162,6 +179,7 @@ static inline size_t swdscope_ring_read(uint8_t *dst, size_t max_len) {
     return n;
 }
 #define SWDSCOPE_WRITE_BYTES(ptr, len) swdscope_ring_write((ptr), (len))
+#define SWDSCOPE_INTERNAL_RING_IMPL 1
 #endif
 #endif
 
@@ -175,10 +193,17 @@ static inline size_t swdscope_ring_read(uint8_t *dst, size_t max_len) {
  *   [10..]  N * f32 LE channel samples
  *   [end-2] CRC-16/CCITT u16 LE over bytes [2 .. end-2]
  */
+static inline void swdscope_note_drop(void) {
+#ifdef SWDSCOPE_INTERNAL_RING_IMPL
+    g_swdscope_ring.dropped++;
+#endif
+}
+
 static inline size_t swdscope_capture_n(uint32_t timestamp_us,
                                         const float *values,
-                                        uint8_t count) {
+                                        size_t count) {
     if (count == 0u || count > SWDSCOPE_MAX_CHANNELS) {
+        swdscope_note_drop();
         return 0u;
     }
     uint8_t frame[12u + (SWDSCOPE_MAX_CHANNELS * 4u)];
@@ -189,7 +214,7 @@ static inline size_t swdscope_capture_n(uint32_t timestamp_us,
     frame[0] = SWDSCOPE_MAGIC_0;
     frame[1] = SWDSCOPE_MAGIC_1;
     frame[2] = SWDSCOPE_PKT_SAMPLES;
-    frame[3] = count;
+    frame[3] = (uint8_t)count;
     swdscope_put_u16_le(&frame[4], seq);
     swdscope_put_u32_le(&frame[6], timestamp_us);
     for (uint8_t i = 0; i < count; ++i) {
@@ -199,7 +224,7 @@ static inline size_t swdscope_capture_n(uint32_t timestamp_us,
     swdscope_put_u16_le(&frame[body_end], crc);
     size_t written = (size_t)SWDSCOPE_WRITE_BYTES(frame, body_end + 2u);
     SWDSCOPE_UNLOCK();
-    return written;
+    return (written == body_end + 2u) ? written : 0u;
 }
 
 /*
@@ -229,7 +254,7 @@ static inline size_t swdscope_trace_event(uint32_t timestamp_us,
     SWDSCOPE_LOCK();
     size_t written = (size_t)SWDSCOPE_WRITE_BYTES(frame, sizeof(frame));
     SWDSCOPE_UNLOCK();
-    return written;
+    return (written == sizeof(frame)) ? written : 0u;
 }
 
 #define SWDSCOPE_CAPTURE(ts_us, ...)                                             \
@@ -237,7 +262,7 @@ static inline size_t swdscope_trace_event(uint32_t timestamp_us,
         const float _swds_vals[] = {__VA_ARGS__};                                \
         (void)swdscope_capture_n((uint32_t)(ts_us),                              \
                                  _swds_vals,                                     \
-                                 (uint8_t)(sizeof(_swds_vals) / sizeof(float))); \
+                                 sizeof(_swds_vals) / sizeof(float));            \
     } while (0)
 
 #define SWDSCOPE_TRACE_BEGIN(ts_us, track_id) \
@@ -248,10 +273,8 @@ static inline size_t swdscope_trace_event(uint32_t timestamp_us,
 
 #ifdef SWDSCOPE_IMPLEMENTATION
 uint16_t g_swdscope_seq = 0u;
-#if !defined(SWDSCOPE_WRITE_BYTES) || !defined(SWDSCOPE_USE_SEGGER_RTT)
-#ifndef SWDSCOPE_USE_SEGGER_RTT
+#ifdef SWDSCOPE_INTERNAL_RING_IMPL
 swdscope_ring_t g_swdscope_ring = {0};
-#endif
 #endif
 #endif
 

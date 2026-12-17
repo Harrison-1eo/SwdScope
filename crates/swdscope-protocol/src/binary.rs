@@ -7,12 +7,21 @@ use crate::cobs::{cobs_decode, cobs_encode};
 use crate::crc::{checksum8, crc16_ccitt, crc16_modbus, crc32_ieee};
 
 /// Binary transport metadata inside `protocol.yaml`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProtocolTransportConfig {
     #[serde(rename = "type", default = "default_uart")]
     pub transport_type: String,
     #[serde(default = "default_baud")]
     pub baudrate: u32,
+}
+
+impl Default for ProtocolTransportConfig {
+    fn default() -> Self {
+        Self {
+            transport_type: default_uart(),
+            baudrate: default_baud(),
+        }
+    }
 }
 
 fn default_uart() -> String {
@@ -156,30 +165,95 @@ impl ProtocolConfig {
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self> {
+        const MAX_PROTOCOL_YAML_BYTES: u64 = 1024 * 1024;
+        let meta = std::fs::metadata(path)?;
+        if meta.len() > MAX_PROTOCOL_YAML_BYTES {
+            return Err(SwdScopeError::Protocol(format!(
+                "protocol.yaml is too large ({} bytes, max {MAX_PROTOCOL_YAML_BYTES})",
+                meta.len()
+            )));
+        }
         let text = std::fs::read_to_string(path)?;
         Self::from_yaml_str(&text)
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.transport.transport_type.trim().is_empty()
+            || self.transport.transport_type.len() > 32
+        {
+            return Err(SwdScopeError::Protocol(
+                "transport.type must be a non-empty string (<= 32 bytes)".into(),
+            ));
+        }
+        if !(300..=4_000_000).contains(&self.transport.baudrate) {
+            return Err(SwdScopeError::Protocol(
+                "transport.baudrate must be within 300..=4000000".into(),
+            ));
+        }
         if self.fields.is_empty() {
             return Err(SwdScopeError::Protocol(
                 "protocol.yaml must declare at least one field".into(),
             ));
+        }
+        if self.fields.len() > 256 {
+            return Err(SwdScopeError::Protocol(
+                "protocol.yaml must declare at most 256 fields".into(),
+            ));
+        }
+        let mut seen_names = std::collections::HashSet::new();
+        for f in &self.fields {
+            if f.name.trim().is_empty() || f.name.len() > 128 {
+                return Err(SwdScopeError::Protocol(
+                    "each field needs a non-empty name (<= 128 bytes)".into(),
+                ));
+            }
+            if !seen_names.insert(f.name.as_str()) {
+                return Err(SwdScopeError::Protocol(format!(
+                    "duplicate field name '{}'",
+                    f.name
+                )));
+            }
+            if !f.scale.is_finite() || !f.offset.is_finite() {
+                return Err(SwdScopeError::Protocol(format!(
+                    "field '{}' scale/offset must be finite",
+                    f.name
+                )));
+            }
         }
         if self.framing.mode == FramingMode::MagicHeader && self.framing.sync_bytes.is_empty() {
             return Err(SwdScopeError::Protocol(
                 "magic_header framing requires non-empty sync_bytes".into(),
             ));
         }
+        if self.framing.sync_bytes.len() > 16 {
+            return Err(SwdScopeError::Protocol(
+                "sync_bytes must be at most 16 bytes".into(),
+            ));
+        }
+        let payload_len = self.fields_byte_len() + self.crc_algorithm().byte_len();
+        let frame_len = match self.framing.mode {
+            FramingMode::MagicHeader => self.framing.sync_bytes.len() + payload_len,
+            FramingMode::Cobs => payload_len + payload_len / 254 + 2,
+            FramingMode::FixedLength => payload_len,
+        };
+        if frame_len > MAX_BINARY_FRAME_BYTES {
+            return Err(SwdScopeError::Protocol(format!(
+                "configured frame size ({frame_len} bytes) exceeds {MAX_BINARY_FRAME_BYTES} byte limit"
+            )));
+        }
         if let Some(crc) = &self.framing.crc {
             let crc_len = crc.algorithm.byte_len();
-            if let Some(off) = crc.offset_from_end
-                && crc_len > 0
-                && off < crc_len
-            {
-                return Err(SwdScopeError::Protocol(format!(
-                    "crc.offset_from_end ({off}) must be >= CRC byte length ({crc_len})"
-                )));
+            if let Some(off) = crc.offset_from_end {
+                if crc_len == 0 {
+                    return Err(SwdScopeError::Protocol(
+                        "crc.offset_from_end cannot be set when algorithm is none".into(),
+                    ));
+                }
+                if off != crc_len {
+                    return Err(SwdScopeError::Protocol(format!(
+                        "crc.offset_from_end={off} is not supported; CRC must be the trailing {crc_len} byte(s)"
+                    )));
+                }
             }
         }
         Ok(())
@@ -220,6 +294,7 @@ pub struct ProtocolStats {
 }
 
 const MAX_BINARY_STREAM_BUF_BYTES: usize = 64 * 1024;
+const MAX_BINARY_FRAME_BYTES: usize = 16 * 1024;
 
 /// Streaming Tier 2 YAML declarative binary frame decoder.
 pub struct BinaryFrameDecoder {
@@ -299,10 +374,18 @@ impl BinaryFrameDecoder {
     pub fn feed_bytes(&mut self, bytes: &[u8], host_now_s: f64) -> Vec<DecodedBinaryFrame> {
         self.buf.extend_from_slice(bytes);
         let mut frames = Vec::new();
+        // Parse with a read cursor and compact once; the previous front-drain-per-byte
+        // implementation was O(n^2) on noisy serial input.
+        let mut start = 0usize;
         match self.config.framing.mode {
-            FramingMode::MagicHeader => self.drain_magic_header(host_now_s, &mut frames),
-            FramingMode::Cobs => self.drain_cobs(host_now_s, &mut frames),
-            FramingMode::FixedLength => self.drain_fixed(host_now_s, &mut frames),
+            FramingMode::MagicHeader => {
+                self.drain_magic_header(host_now_s, &mut frames, &mut start)
+            }
+            FramingMode::Cobs => self.drain_cobs(host_now_s, &mut frames, &mut start),
+            FramingMode::FixedLength => self.drain_fixed(host_now_s, &mut frames, &mut start),
+        }
+        if start > 0 {
+            self.buf.drain(..start);
         }
         if self.buf.len() > MAX_BINARY_STREAM_BUF_BYTES {
             let excess = self.buf.len() - MAX_BINARY_STREAM_BUF_BYTES;
@@ -313,31 +396,38 @@ impl BinaryFrameDecoder {
         frames
     }
 
-    fn drain_magic_header(&mut self, host_now_s: f64, out: &mut Vec<DecodedBinaryFrame>) {
+    fn drain_magic_header(
+        &mut self,
+        host_now_s: f64,
+        out: &mut Vec<DecodedBinaryFrame>,
+        start: &mut usize,
+    ) {
         let sync = self.config.framing.sync_bytes.clone();
         let sync_len = sync.len();
         let total_len = sync_len + self.config.payload_with_crc_len();
 
         loop {
-            let Some(pos) = find_subslice(&self.buf, &sync) else {
+            let Some(pos) = find_subslice(&self.buf[*start..], &sync) else {
                 // Keep at most `sync_len - 1` trailing bytes that might be a partial sync header.
-                if self.buf.len() >= sync_len {
-                    let drop_n = self.buf.len() - (sync_len - 1);
-                    self.buf.drain(..drop_n);
+                let remaining = self.buf.len().saturating_sub(*start);
+                if remaining >= sync_len {
+                    let keep = sync_len.saturating_sub(1);
+                    let drop_n = remaining - keep;
+                    *start += drop_n;
                     self.stats.bytes_discarded += drop_n as u64;
                 }
                 break;
             };
             if pos > 0 {
-                self.buf.drain(..pos);
+                *start += pos;
                 self.stats.bytes_discarded += pos as u64;
             }
-            if self.buf.len() < total_len {
+            if self.buf.len().saturating_sub(*start) < total_len {
                 break;
             }
-            let raw_frame = self.buf[..total_len].to_vec();
+            let raw_frame = self.buf[*start..*start + total_len].to_vec();
             if verify_crc(&raw_frame[sync_len..], &self.config) {
-                self.buf.drain(..total_len);
+                *start += total_len;
                 let body = raw_frame[sync_len..].to_vec();
                 if let Ok(decoded) = self.unpack_body(&body, raw_frame, true, host_now_s) {
                     self.stats.frames_ok += 1;
@@ -361,17 +451,22 @@ impl BinaryFrameDecoder {
                         },
                     });
                 }
-                self.buf.drain(..1);
+                *start += 1;
                 self.stats.bytes_discarded += 1;
             }
         }
     }
 
-    fn drain_cobs(&mut self, host_now_s: f64, out: &mut Vec<DecodedBinaryFrame>) {
+    fn drain_cobs(
+        &mut self,
+        host_now_s: f64,
+        out: &mut Vec<DecodedBinaryFrame>,
+        start: &mut usize,
+    ) {
         let expected_len = self.config.payload_with_crc_len();
-        while let Some(delim) = self.buf.iter().position(|&b| b == 0x00) {
-            let encoded = self.buf[..delim].to_vec();
-            self.buf.drain(..=delim);
+        while let Some(delim) = self.buf[*start..].iter().position(|&b| b == 0x00) {
+            let encoded = self.buf[*start..*start + delim].to_vec();
+            *start += delim + 1;
             if encoded.is_empty() {
                 continue;
             }
@@ -393,19 +488,24 @@ impl BinaryFrameDecoder {
         }
     }
 
-    fn drain_fixed(&mut self, host_now_s: f64, out: &mut Vec<DecodedBinaryFrame>) {
+    fn drain_fixed(
+        &mut self,
+        host_now_s: f64,
+        out: &mut Vec<DecodedBinaryFrame>,
+        start: &mut usize,
+    ) {
         let total_len = self.config.payload_with_crc_len();
-        while self.buf.len() >= total_len {
-            let body = self.buf[..total_len].to_vec();
+        while self.buf.len().saturating_sub(*start) >= total_len {
+            let body = self.buf[*start..*start + total_len].to_vec();
             if verify_crc(&body, &self.config) {
-                self.buf.drain(..total_len);
+                *start += total_len;
                 if let Ok(decoded) = self.unpack_body(&body, body.clone(), true, host_now_s) {
                     self.stats.frames_ok += 1;
                     out.push(decoded);
                 }
             } else {
                 self.stats.crc_errors += 1;
-                self.buf.drain(..1);
+                *start += 1;
                 self.stats.bytes_discarded += 1;
             }
         }
@@ -428,6 +528,12 @@ impl BinaryFrameDecoder {
         for field in &self.config.fields {
             let spec = field.field_type.to_scalar_spec();
             let sz = spec.byte_size();
+            if cursor + sz > body.len() {
+                return Err(SwdScopeError::InvalidBufferLength {
+                    expected: cursor + sz,
+                    actual: body.len(),
+                });
+            }
             let val = spec.decode_from_bytes(&body[cursor..cursor + sz], endian)?;
             cursor += sz;
 
@@ -437,8 +543,8 @@ impl BinaryFrameDecoder {
                 let raw_u64 = if field.field_type == FieldType::U32 {
                     let cur32 = val.as_f64().max(0.0).round() as u32;
                     if let Some(prev32) = self.last_dev_ts_u32
-                        && cur32 < prev32
-                        && (prev32.wrapping_sub(cur32) > 0x8000_0000)
+                        && prev32 >= 0x8000_0000
+                        && cur32 < 0x4000_0000
                     {
                         self.dev_ts_wrap_epoch = self.dev_ts_wrap_epoch.wrapping_add(1);
                     }
@@ -655,5 +761,90 @@ fields:
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].signals[0].1, 0.0);
         assert_eq!(out[0].signals[1].1, 0.0);
+    }
+
+    #[test]
+    fn validate_rejects_non_trailing_crc_duplicate_fields_and_oversized_frames() {
+        let bad_offset = MANUAL_YAML.replace("offset_from_end: 2", "offset_from_end: 4");
+        assert!(ProtocolConfig::from_yaml_str(&bad_offset).is_err());
+        let none_crc_offset = MANUAL_YAML.replace(
+            "    algorithm: crc16_ccitt\n    offset_from_end: 2",
+            "    algorithm: none\n    offset_from_end: 2",
+        );
+        assert!(ProtocolConfig::from_yaml_str(&none_crc_offset).is_err());
+
+        let duplicate = r#"
+framing:
+  mode: magic_header
+  sync_bytes: [0xAA]
+fields:
+  - name: iq
+    type: f32
+  - name: iq
+    type: u16
+"#;
+        assert!(ProtocolConfig::from_yaml_str(duplicate).is_err());
+
+        let mut huge =
+            String::from("framing:\n  mode: magic_header\n  sync_bytes: [0xAA]\nfields:\n");
+        for i in 0..20 {
+            huge.push_str(&format!("  - name: field_{i}\n    type: f64\n"));
+        }
+        // 20 * 8 = 160 bytes payload, still valid
+        assert!(ProtocolConfig::from_yaml_str(&huge).is_ok());
+        for i in 20..2100 {
+            huge.push_str(&format!("  - name: field_{i}\n    type: f64\n"));
+        }
+        let err = ProtocolConfig::from_yaml_str(&huge).unwrap_err();
+        assert!(err.to_string().contains("at most 256") || err.to_string().contains("exceeds"));
+    }
+
+    #[test]
+    fn fixed_length_and_partial_cobs_frames_decode_correctly() {
+        let fixed_yaml = r#"
+framing:
+  mode: fixed_length
+  endian: little
+  crc:
+    algorithm: checksum8
+fields:
+  - name: seq
+    type: u16
+  - name: value
+    type: f32
+"#;
+        let cfg = ProtocolConfig::from_yaml_str(fixed_yaml).unwrap();
+        let mut enc = BinaryFrameDecoder::new(cfg).unwrap();
+        let f1 = enc.encode_frame(&[1.0, 2.5]).unwrap();
+        let f2 = enc.encode_frame(&[2.0, -3.25]).unwrap();
+        assert_eq!(f1.len(), 2 + 4 + 1);
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&[0x00, 0xFF]); // leading noise -> resync bytewise
+        wire.extend_from_slice(&f1);
+        wire.extend_from_slice(&f2);
+        let mut decoded = Vec::new();
+        for chunk in wire.chunks(3) {
+            decoded.extend(enc.feed_bytes(chunk, 0.0));
+        }
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].signals[1].1, 2.5);
+        assert!((decoded[1].signals[1].1 - (-3.25)).abs() < 1e-9);
+
+        let cobs_yaml = r#"
+framing:
+  mode: cobs
+fields:
+  - name: value
+    type: u32
+"#;
+        let mut enc =
+            BinaryFrameDecoder::new(ProtocolConfig::from_yaml_str(cobs_yaml).unwrap()).unwrap();
+        let frame = enc.encode_frame(&[0x1122_3344 as f64]).unwrap();
+        let split = frame.len() / 2;
+        assert!(enc.feed_bytes(&frame[..split], 0.0).is_empty());
+        let decoded = enc.feed_bytes(&frame[split..], 0.0);
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].signals[0].1, 0x1122_3344 as f64);
+        assert_eq!(enc.stats().frames_ok, 1);
     }
 }
