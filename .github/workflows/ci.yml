@@ -26,7 +26,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libudev-dev pkg-config libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
+          sudo apt-get install -y libudev-dev pkg-config libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev clang lld
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
@@ -40,6 +40,7 @@ jobs:
         run: |
           cat << 'EOF' > /tmp/sdk_ci_test.c
           #define SWDSCOPE_IMPLEMENTATION
+          #define SWDSCOPE_USE_INTERNAL_RING
           #include "target-sdk/c/swdscope_target.h"
           int main(void) {
               SWDSCOPE_CAPTURE(1000u, 1.0f, 2.0f, 3.0f);
@@ -49,3 +50,28 @@ jobs:
           }
           EOF
           cc -std=c11 -Wall -Wextra -Werror -pedantic -I. /tmp/sdk_ci_test.c -o /tmp/sdk_ci_test && /tmp/sdk_ci_test
+          cat << 'EOF' > /tmp/sdk_ci_custom_sink.c
+          #include <stdio.h>
+          static unsigned long sink_bytes = 0;
+          static unsigned long sink_write(const unsigned char *p, unsigned long n) {
+              (void)p;
+              sink_bytes += n;
+              return n;
+          }
+          #define SWDSCOPE_WRITE_BYTES(p, n) sink_write((p), (n))
+          #define SWDSCOPE_IMPLEMENTATION
+          #include "target-sdk/c/swdscope_target.h"
+          int main(void) {
+              SWDSCOPE_CAPTURE(1000u, 1.0f, 2.0f);
+              SWDSCOPE_TRACE_BEGIN(1010u, 1u);
+              SWDSCOPE_TRACE_END(1020u, 1u);
+              return sink_bytes > 0 ? 0 : 1;
+          }
+          EOF
+          cc -std=c99 -Wall -Wextra -Werror -pedantic -I. /tmp/sdk_ci_custom_sink.c -o /tmp/sdk_ci_custom_sink && /tmp/sdk_ci_custom_sink
+          printf '#define SWDSCOPE_IMPLEMENTATION\n#include "target-sdk/c/swdscope_target.h"\n' > /tmp/sdk_ci_no_sink.c
+          if cc -std=c11 -I. /tmp/sdk_ci_no_sink.c -o /tmp/sdk_ci_no_sink 2>/tmp/sdk_ci_no_sink.log; then
+            echo "SDK implementation unexpectedly compiled without a transport sink"
+            exit 1
+          fi
+          grep -q "needs a transport" /tmp/sdk_ci_no_sink.log
