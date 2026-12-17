@@ -38,6 +38,17 @@ impl MemoryRegion {
     }
 }
 
+/// Returns `false` if `[addr, addr + len)` overlaps any declared read-only region.
+///
+/// `WatchVariable::read_only` covers const/Flash metadata from ELF debug info; this
+/// helper additionally enforces explicit `MemoryRegion { writable: false }` entries
+/// supplied by a project or ELF section table.
+pub fn is_write_permitted(addr: u64, len: usize, regions: &[MemoryRegion]) -> bool {
+    !regions
+        .iter()
+        .any(|r| !r.writable && r.overlaps_range(addr, len))
+}
+
 /// ARM Cortex-M standard peripheral region (`0x4000_0000 .. 0x6000_0000`).
 pub const CORTEX_M_PERIPHERAL_START: u64 = 0x4000_0000;
 pub const CORTEX_M_PERIPHERAL_END: u64 = 0x6000_0000;
@@ -166,5 +177,28 @@ mod tests {
         assert!(!is_safe_sram_region(0x3FC8_FFF0, 32, &regions));
         // Unlisted ESP32 peripheral at 0x3FF0_0000 is blocked when explicit SRAM regions exist
         assert!(!is_safe_sram_region(0x3FF0_0000, 4, &regions));
+    }
+
+    #[test]
+    fn write_permission_denies_read_only_region_overlap() {
+        let regions = [MemoryRegion {
+            name: "RO_CONFIG".into(),
+            start: 0x2000_0100,
+            end: 0x2000_0104,
+            kind: MemoryRegionKind::Flash,
+            writable: false,
+        }];
+        assert!(is_write_permitted(0x2000_0000, 4, &regions));
+        assert!(is_write_permitted(0x2000_0104, 4, &regions));
+        assert!(!is_write_permitted(0x2000_00FC, 8, &regions));
+        assert!(!is_write_permitted(0x2000_0103, 1, &regions));
+        let writable = [MemoryRegion {
+            name: "RW".into(),
+            start: 0x2000_0100,
+            end: 0x2000_0200,
+            kind: MemoryRegionKind::Sram,
+            writable: true,
+        }];
+        assert!(is_write_permitted(0x2000_0100, 4, &writable));
     }
 }

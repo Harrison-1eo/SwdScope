@@ -23,6 +23,9 @@ pub enum SwdScopeError {
     #[error("Invalid bitfield specification: {0}")]
     InvalidBitfield(String),
 
+    #[error("Invalid value: {0}")]
+    InvalidValue(String),
+
     #[error("Variable '{0}' is read-only and cannot be written")]
     ReadOnlyVariable(String),
 

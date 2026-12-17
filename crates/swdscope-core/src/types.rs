@@ -142,6 +142,80 @@ impl ScalarValue {
 }
 
 impl ScalarSpec {
+    /// Converts an engineering value to a typed target value, rejecting values that are
+    /// non-finite or cannot be represented by `self` without silent clamping.
+    ///
+    /// This is the write-path counterpart to [`ScalarValue::from_f64_for_spec`]; protocol
+    /// encoders may still use the clamping helper, while live target writes must not.
+    pub fn try_from_f64(self, val: f64) -> Result<ScalarValue> {
+        if !val.is_finite() {
+            return Err(SwdScopeError::InvalidValue(format!(
+                "non-finite value {val} for {self:?}"
+            )));
+        }
+        // Use exact exclusive power-of-two upper bounds *after* rounding. Comparing against
+        // `u64::MAX as f64` / `i64::MAX as f64` is unsafe because those constants round up
+        // to 2^64 / 2^63, letting out-of-range floats saturate in the `as` cast.
+        let round_unsigned = |bits: u32| -> Result<u64> {
+            let rounded = val.round();
+            let upper_exclusive = 2_f64.powi(bits as i32);
+            if rounded < 0.0 || rounded >= upper_exclusive {
+                Err(SwdScopeError::InvalidValue(format!(
+                    "value {val} is outside the unsigned {bits}-bit range for {self:?}"
+                )))
+            } else {
+                Ok(rounded as u64)
+            }
+        };
+        let round_signed = |bits: u32| -> Result<i64> {
+            let rounded = val.round();
+            let half = 2_f64.powi(bits.saturating_sub(1) as i32);
+            if rounded < -half || rounded >= half {
+                Err(SwdScopeError::InvalidValue(format!(
+                    "value {val} is outside the signed {bits}-bit range for {self:?}"
+                )))
+            } else {
+                Ok(rounded as i64)
+            }
+        };
+        match self {
+            ScalarSpec::Bool => Ok(ScalarValue::Bool(val != 0.0)),
+            ScalarSpec::U8 => Ok(ScalarValue::Unsigned(round_unsigned(8)?)),
+            ScalarSpec::I8 => Ok(ScalarValue::Signed(round_signed(8)?)),
+            ScalarSpec::U16 => Ok(ScalarValue::Unsigned(round_unsigned(16)?)),
+            ScalarSpec::I16 => Ok(ScalarValue::Signed(round_signed(16)?)),
+            ScalarSpec::U32 => Ok(ScalarValue::Unsigned(round_unsigned(32)?)),
+            ScalarSpec::I32 => Ok(ScalarValue::Signed(round_signed(32)?)),
+            ScalarSpec::U64 => Ok(ScalarValue::Unsigned(round_unsigned(64)?)),
+            ScalarSpec::I64 => Ok(ScalarValue::Signed(round_signed(64)?)),
+            ScalarSpec::F32 => {
+                let v = val as f32;
+                if v.is_finite() {
+                    Ok(ScalarValue::Float(v as f64))
+                } else {
+                    Err(SwdScopeError::InvalidValue(format!(
+                        "value {val} overflows f32"
+                    )))
+                }
+            }
+            ScalarSpec::F64 => Ok(ScalarValue::Float(val)),
+            ScalarSpec::Bitfield {
+                bit_width, signed, ..
+            } => {
+                if bit_width == 0 || bit_width > 64 {
+                    return Err(SwdScopeError::InvalidValue(format!(
+                        "invalid bitfield width {bit_width}"
+                    )));
+                }
+                if signed {
+                    Ok(ScalarValue::Signed(round_signed(u32::from(bit_width))?))
+                } else {
+                    Ok(ScalarValue::Unsigned(round_unsigned(u32::from(bit_width))?))
+                }
+            }
+        }
+    }
+
     /// Number of bytes occupied in target memory.
     pub fn byte_size(self) -> usize {
         match self {
@@ -718,26 +792,8 @@ impl SymbolTable {
     /// Builds `flat_scalars` index from `roots` (indexing up to `eager_array_limit` items per array).
     pub fn rebuild_index(&mut self, eager_array_limit: usize) {
         self.flat_scalars.clear();
-        let mut stack: Vec<SymbolNode> = self.roots.clone();
-        while let Some(node) = stack.pop() {
-            match node.kind {
-                SymbolNodeKind::Scalar(var) => {
-                    self.flat_scalars.insert(var.canonical_path.clone(), var);
-                }
-                SymbolNodeKind::Struct { children } => {
-                    for child in children {
-                        stack.push(child);
-                    }
-                }
-                SymbolNodeKind::Array(desc) => {
-                    let n = desc.len.min(eager_array_limit);
-                    for i in 0..n {
-                        if let Some(elem) = desc.materialize_element(i) {
-                            stack.push(elem);
-                        }
-                    }
-                }
-            }
+        for root in &self.roots {
+            index_symbol_node(root, eager_array_limit, &mut self.flat_scalars);
         }
     }
 
@@ -779,6 +835,73 @@ impl SymbolTable {
     }
 }
 
+/// Adds one root symbol to the eager index. Scalar members of structs are all indexed;
+/// each array receives a *single* shared budget so nested arrays of rank N cannot expand
+/// to `limit^N` scalars.
+fn index_symbol_node(
+    node: &SymbolNode,
+    eager_array_limit: usize,
+    out: &mut BTreeMap<String, WatchVariable>,
+) {
+    match &node.kind {
+        SymbolNodeKind::Scalar(var) => {
+            out.insert(var.canonical_path.clone(), var.clone());
+        }
+        SymbolNodeKind::Struct { children } => {
+            for child in children {
+                index_symbol_node(child, eager_array_limit, out);
+            }
+        }
+        SymbolNodeKind::Array(desc) => {
+            let mut budget = eager_array_limit;
+            index_array_with_budget(desc, &mut budget, out);
+        }
+    }
+}
+
+fn index_array_with_budget(
+    desc: &LazyArrayDesc,
+    budget: &mut usize,
+    out: &mut BTreeMap<String, WatchVariable>,
+) {
+    for i in 0..desc.len {
+        if *budget == 0 {
+            break;
+        }
+        let Some(elem) = desc.materialize_element(i) else {
+            break;
+        };
+        index_nested_element(&elem, budget, out);
+    }
+}
+
+fn index_nested_element(
+    node: &SymbolNode,
+    budget: &mut usize,
+    out: &mut BTreeMap<String, WatchVariable>,
+) {
+    if *budget == 0 {
+        return;
+    }
+    match &node.kind {
+        SymbolNodeKind::Scalar(var) => {
+            out.insert(var.canonical_path.clone(), var.clone());
+            *budget = budget.saturating_sub(1);
+        }
+        SymbolNodeKind::Struct { children } => {
+            for child in children {
+                if *budget == 0 {
+                    break;
+                }
+                index_nested_element(child, budget, out);
+            }
+        }
+        SymbolNodeKind::Array(desc) => {
+            index_array_with_budget(desc, budget, out);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -808,6 +931,69 @@ mod tests {
                 assert_eq!(decoded, val, "mismatch for {spec:?} ({endian:?})");
             }
         }
+    }
+
+    #[test]
+    fn strict_scalar_conversion_rejects_non_finite_and_out_of_range() {
+        assert!(ScalarSpec::U8.try_from_f64(256.0).is_err());
+        assert!(ScalarSpec::U8.try_from_f64(-1.0).is_err());
+        assert!(ScalarSpec::U8.try_from_f64(255.9).is_err());
+        assert_eq!(
+            ScalarSpec::U8.try_from_f64(200.0).unwrap(),
+            ScalarValue::Unsigned(200)
+        );
+        assert!(ScalarSpec::I16.try_from_f64(f64::NAN).is_err());
+        assert!(ScalarSpec::F32.try_from_f64(f64::INFINITY).is_err());
+        assert!(ScalarSpec::F32.try_from_f64(1e300).is_err());
+        assert!(ScalarSpec::Bool.try_from_f64(f64::NAN).is_err());
+        assert_eq!(
+            ScalarSpec::Bool.try_from_f64(-2.5).unwrap(),
+            ScalarValue::Bool(true)
+        );
+        let bf = ScalarSpec::Bitfield {
+            container_bytes: 2,
+            bit_offset: 4,
+            bit_width: 4,
+            signed: false,
+        };
+        assert!(bf.try_from_f64(16.0).is_err());
+        assert_eq!(bf.try_from_f64(15.0).unwrap(), ScalarValue::Unsigned(15));
+        let sbf = ScalarSpec::Bitfield {
+            container_bytes: 2,
+            bit_offset: 4,
+            bit_width: 4,
+            signed: true,
+        };
+        assert!(sbf.try_from_f64(8.0).is_err());
+        assert!(sbf.try_from_f64(-9.0).is_err());
+        assert_eq!(sbf.try_from_f64(-8.0).unwrap(), ScalarValue::Signed(-8));
+
+        // Power-of-two exclusive bounds must reject values that would saturate in `as` casts.
+        assert!(
+            ScalarSpec::U64
+                .try_from_f64(18446744073709551616.0)
+                .is_err()
+        );
+        assert!(ScalarSpec::I64.try_from_f64(9223372036854775808.0).is_err());
+        assert!(ScalarSpec::I64.try_from_f64(-1.0e19).is_err());
+        let sbf55 = ScalarSpec::Bitfield {
+            container_bytes: 7,
+            bit_offset: 0,
+            bit_width: 55,
+            signed: true,
+        };
+        assert!(sbf55.try_from_f64(18014398509481984.0).is_err());
+        assert_eq!(
+            sbf55.try_from_f64(9007199254740992.0).unwrap(),
+            ScalarValue::Signed(9007199254740992)
+        );
+        let ubf63 = ScalarSpec::Bitfield {
+            container_bytes: 8,
+            bit_offset: 0,
+            bit_width: 63,
+            signed: false,
+        };
+        assert!(ubf63.try_from_f64(9223372036854775808.0).is_err());
     }
 
     #[test]
