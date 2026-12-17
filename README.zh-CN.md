@@ -4,9 +4,11 @@
   <a href="README.md">English</a> | <strong>简体中文</strong>
 </p>
 
-> **100% 开源且永久免费商用（MIT OR Apache-2.0）** — 无通道数限制，无 Pro 付费墙。
-
 **SwdScope** 是一款纯 Rust 编写的跨平台 **无侵入 SWD 实时变量示波器**、**多源二进制协议可视化工具**、**在线 RAM 调参工作台**、**Perfetto RTOS 时间轴桥接器** 与 **AI Agent 闭环调参 MCP Server**。
+
+<p align="center">
+  <img src="docs/assets/swdscope-workbench.png" alt="SwdScope 桌面工作台预览：FOC 电机实时波形、在线调参控件、FFT 频谱与 RTT 日志" width="900">
+</p>
 
 > *“无需修改一行固件代码，拖入 `.elf` 即可通过 SWD 以 kHz 级频率实时绘制 MCU 内存波形、在线拖动滑块调 PID 参数，并统一接管高速 RTT、串口二进制协议与 Perfetto RTOS 时间轴。”*
 

@@ -4,9 +4,11 @@
   <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-> **100% Open-Source & Free for Commercial Use Forever (MIT OR Apache-2.0)** — No variable limits, no Pro paywalls.
-
 **SwdScope** is a pure-Rust, cross-platform **non-intrusive SWD live variable oscilloscope**, **declarative binary protocol visualizer**, **live RAM parameter tuner**, **Perfetto RTOS trace bridge**, and **AI MCP hardware-in-the-loop server**.
+
+<p align="center">
+  <img src="docs/assets/swdscope-workbench.png" alt="SwdScope desktop workbench showing live FOC motor waveforms, tuning controls, FFT spectrum, and RTT logs" width="900">
+</p>
 
 > *"Without modifying a single line of firmware, drop your `.elf` into SwdScope to plot kHz MCU RAM waveforms over SWD, drag sliders to live-tune PID gains while the CPU runs, inspect RTT/UART binary frames, and open RTOS timelines in Google Perfetto with one click."*
 
