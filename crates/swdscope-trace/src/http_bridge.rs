@@ -58,7 +58,12 @@ impl PerfettoHttpBridge {
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(20));
                         }
-                        Err(_) => break,
+                        Err(_) if stop_worker.load(Ordering::Relaxed) => break,
+                        Err(_) => {
+                            // Transient accept errors (e.g. reset by a local browser probe)
+                            // must not permanently kill the bridge while the app runs.
+                            thread::sleep(Duration::from_millis(20));
+                        }
                     }
                 }
             })?;
@@ -94,12 +99,26 @@ impl Drop for PerfettoHttpBridge {
 }
 
 fn handle_http_connection(stream: &mut std::net::TcpStream, payload: &[u8]) -> std::io::Result<()> {
-    let mut req_buf = [0u8; 2048];
-    let n = stream.read(&mut req_buf)?;
-    if n == 0 {
+    // A single read() may only return the first line of the request; keep reading until
+    // the header terminator (bounded) so browsers/Perfetto clients always get a response.
+    const MAX_HTTP_REQUEST_BYTES: usize = 8 * 1024;
+    let mut req_buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 1024];
+    while req_buf.len() < MAX_HTTP_REQUEST_BYTES {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        req_buf.extend_from_slice(&chunk[..n]);
+        if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.windows(2).any(|w| w == b"\n\n")
+        {
+            break;
+        }
+    }
+    if req_buf.is_empty() {
         return Ok(());
     }
-    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+    let req_str = String::from_utf8_lossy(&req_buf);
     let first_line = req_str.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
@@ -140,7 +159,9 @@ fn handle_http_connection(stream: &mut std::net::TcpStream, payload: &[u8]) -> s
         body.len()
     );
     stream.write_all(resp.as_bytes())?;
-    stream.write_all(body)?;
+    if method != "HEAD" {
+        stream.write_all(body)?;
+    }
     stream.flush()
 }
 
