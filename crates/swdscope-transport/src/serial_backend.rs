@@ -1,10 +1,10 @@
 use std::io::Read;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, bounded};
+use crossbeam_channel::{Receiver, TrySendError, bounded};
 use serde::{Deserialize, Serialize};
 use swdscope_core::{Result, SwdScopeError};
 
@@ -43,6 +43,7 @@ pub fn list_serial_ports() -> Vec<SerialPortSummary> {
 /// Background UART reader pushing raw byte chunks over a bounded channel.
 pub struct SerialReaderWorker {
     stop_flag: Arc<AtomicBool>,
+    dropped_bytes: Arc<AtomicU64>,
     rx: Receiver<Vec<u8>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -58,9 +59,11 @@ impl SerialReaderWorker {
                 ))
             })?;
 
-        let (tx, rx) = bounded::<Vec<u8>>(256);
+        let (tx, rx) = bounded::<Vec<u8>>(1024);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop_flag);
+        let dropped_bytes = Arc::new(AtomicU64::new(0));
+        let worker_dropped = Arc::clone(&dropped_bytes);
 
         let thread = thread::Builder::new()
             .name("swdscope-serial-io".into())
@@ -69,10 +72,27 @@ impl SerialReaderWorker {
                 while !worker_stop.load(Ordering::Relaxed) {
                     match port.read(&mut buf) {
                         Ok(n) if n > 0 => {
-                            let _ = tx.try_send(buf[..n].to_vec());
+                            // Never block the sole port reader on a full queue (that lets the
+                            // OS/USB-UART FIFO overflow uncounted); drop in user space and
+                            // account every discarded byte instead, keeping the port drained.
+                            if tx.is_full() {
+                                worker_dropped.fetch_add(n as u64, Ordering::Relaxed);
+                                continue;
+                            }
+                            match tx.try_send(buf[..n].to_vec()) {
+                                Ok(()) => {}
+                                Err(TrySendError::Full(chunk)) => {
+                                    worker_dropped.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                                }
+                                Err(TrySendError::Disconnected(_)) => break,
+                            }
                         }
                         Ok(_) => {}
-                        Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                        Err(ref e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+                            ) => {}
                         Err(_) => break,
                     }
                 }
@@ -80,6 +100,7 @@ impl SerialReaderWorker {
 
         Ok(Self {
             stop_flag,
+            dropped_bytes,
             rx,
             thread: Some(thread),
         })
@@ -87,6 +108,10 @@ impl SerialReaderWorker {
 
     pub fn receiver(&self) -> &Receiver<Vec<u8>> {
         &self.rx
+    }
+
+    pub fn dropped_bytes(&self) -> u64 {
+        self.dropped_bytes.load(Ordering::Relaxed)
     }
 }
 

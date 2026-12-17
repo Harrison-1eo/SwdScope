@@ -6,7 +6,7 @@ use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use parking_lot::RwLock;
 use swdscope_core::{
     ActiveVar, ControlCmd, MemoryRegion, SampleBatch, TerminalLine, TraceEvent, TransportStats,
-    WriteCommand,
+    WriteCommand, is_write_permitted,
 };
 
 use crate::coalescer::{PlannedReadChunk, build_read_plan, extract_samples_from_chunk};
@@ -60,7 +60,8 @@ impl TransportWorkerHandle {
     ) -> std::io::Result<Self> {
         let (cmd_tx, cmd_rx) = unbounded::<ControlCmd>();
         let (write_tx, write_rx) = unbounded::<WriteCommand>();
-        let (batch_tx, batch_rx) = bounded::<SampleBatch>(cfg.batch_channel_capacity.max(64));
+        let (batch_tx, batch_rx) =
+            bounded::<SampleBatch>(cfg.batch_channel_capacity.clamp(64, 65_536));
         let (aux_tx, aux_rx) = bounded::<AuxEvent>(2048);
 
         let initial_stats = TransportStats {
@@ -142,14 +143,18 @@ fn io_worker_loop(
     aux_tx: Sender<AuxEvent>,
     stats: Arc<RwLock<TransportStats>>,
 ) {
+    // Defensive clamps even if a caller bypasses project-config validation (e.g. tests/API use).
+    cfg.max_coalesce_gap = cfg.max_coalesce_gap.min(4096);
+    cfg.max_coalesce_chunk = cfg.max_coalesce_chunk.clamp(8, 65_536);
+    cfg.poll_rate_hz = cfg.poll_rate_hz.clamp(50, 20_000);
     let mut plan: Vec<PlannedReadChunk> = build_read_plan(
         &active_vars,
         cfg.max_coalesce_gap,
         cfg.max_coalesce_chunk,
         &cfg.memory_regions,
     );
-    let mut read_buf = vec![0u8; cfg.max_coalesce_chunk.max(1024)];
-    let mut poll_rate_hz = cfg.poll_rate_hz.max(10);
+    let mut read_buf = vec![0u8; cfg.max_coalesce_chunk.clamp(1024, 65_536)];
+    let mut poll_rate_hz = cfg.poll_rate_hz;
     let mut paused = false;
     let mut consecutive_errors: u32 = 0;
 
@@ -206,15 +211,18 @@ fn io_worker_loop(
                     }
                     stats.write().coalesced_chunks = plan.len();
                 }
-                ControlCmd::Write(w) => {
-                    if let Err(e) = transport.write_variable(&w) {
-                        stats.write().last_error = Some(e.to_string());
-                    } else {
-                        write_count += 1;
-                    }
-                }
+                ControlCmd::Write(w) => match validate_write_command(&w, &cfg.memory_regions) {
+                    Ok(checked) => match transport.write_variable(&checked) {
+                        Ok(()) => {
+                            write_count += 1;
+                            stats.write().last_error = None;
+                        }
+                        Err(e) => stats.write().last_error = Some(e.to_string()),
+                    },
+                    Err(e) => stats.write().last_error = Some(e),
+                },
                 ControlCmd::SetPollRateHz(hz) => {
-                    poll_rate_hz = hz.clamp(10, 50_000);
+                    poll_rate_hz = hz.clamp(50, 20_000);
                 }
                 ControlCmd::Pause => {
                     paused = true;
@@ -232,12 +240,16 @@ fn io_worker_loop(
 
         // 2. Priority Live Tuning write queue: ALWAYS drain before sampling cycle!
         while let Ok(write_cmd) = write_rx.try_recv() {
-            match transport.write_variable(&write_cmd) {
-                Ok(()) => {
-                    write_count += 1;
-                }
+            match validate_write_command(&write_cmd, &cfg.memory_regions) {
+                Ok(checked) => match transport.write_variable(&checked) {
+                    Ok(()) => {
+                        write_count += 1;
+                        stats.write().last_error = None;
+                    }
+                    Err(e) => stats.write().last_error = Some(e.to_string()),
+                },
                 Err(e) => {
-                    stats.write().last_error = Some(e.to_string());
+                    stats.write().last_error = Some(e);
                 }
             }
         }
@@ -258,29 +270,35 @@ fn io_worker_loop(
         // 4. Execute coalesced memory reads
         if !plan.is_empty() {
             let mut batch_samples = Vec::with_capacity(active_vars.len());
-            let mut read_err = None;
+            let mut chunk_errors: Vec<String> = Vec::new();
+            let mut successful_chunks = 0usize;
             for chunk in &plan {
                 match transport.read_memory_chunk(chunk, &mut read_buf[..chunk.byte_len]) {
                     Ok(()) => {
                         match extract_samples_from_chunk(chunk, &read_buf[..chunk.byte_len]) {
-                            Ok(pts) => batch_samples.extend(pts),
+                            Ok(pts) => {
+                                successful_chunks += 1;
+                                batch_samples.extend(pts);
+                            }
                             Err(e) => {
-                                read_err = Some(e.to_string());
-                                break;
+                                chunk_errors.push(e.to_string());
                             }
                         }
                     }
                     Err(e) => {
-                        read_err = Some(e.to_string());
-                        break;
+                        chunk_errors.push(e.to_string());
                     }
                 }
             }
 
-            if let Some(err) = read_err {
+            // Only declare the transport disconnected when *every* planned chunk fails.
+            // A single unmapped/stale variable must not freeze all other healthy channels.
+            if successful_chunks == 0 {
                 consecutive_errors = consecutive_errors.saturating_add(1);
                 let mut s = stats.write();
-                s.last_error = Some(err);
+                if let Some(err) = chunk_errors.last() {
+                    s.last_error = Some(err.clone());
+                }
                 if consecutive_errors >= 3 {
                     s.connected = false;
                     s.sample_rate_hz = 0.0;
@@ -289,11 +307,20 @@ fn io_worker_loop(
                 thread::sleep(Duration::from_millis(20));
                 continue;
             }
-            if consecutive_errors > 0 {
-                consecutive_errors = 0;
+            consecutive_errors = 0;
+            {
                 let mut s = stats.write();
-                s.last_error = None;
                 s.connected = true;
+                s.last_error = if chunk_errors.is_empty() {
+                    None
+                } else {
+                    Some(format!(
+                        "{} of {} read chunks failed: {}",
+                        chunk_errors.len(),
+                        plan.len(),
+                        chunk_errors[0]
+                    ))
+                };
             }
 
             if !batch_samples.is_empty() {
@@ -339,7 +366,6 @@ fn io_worker_loop(
             s.total_samples = total_samples;
             s.dropped_packets = dropped_packets;
             s.write_count = write_count;
-            s.connected = true;
             rate_window_start = now;
             rate_window_batches = 0;
         }
@@ -367,4 +393,33 @@ fn io_worker_loop(
             }
         }
     }
+}
+
+/// Validates a live write against variable type, read-only metadata, and memory region
+/// permissions before it reaches the transport. Returns the exact engineering value that
+/// represents the validated typed scalar (so integer rounding is visible to callers).
+fn validate_write_command(
+    cmd: &WriteCommand,
+    regions: &[MemoryRegion],
+) -> Result<WriteCommand, String> {
+    if cmd.var.read_only {
+        return Err(format!(
+            "variable '{}' is read-only",
+            cmd.var.canonical_path
+        ));
+    }
+    if !is_write_permitted(cmd.var.address, cmd.var.value_type.byte_size(), regions) {
+        return Err(format!(
+            "variable '{}' overlaps a declared read-only memory region",
+            cmd.var.canonical_path
+        ));
+    }
+    let raw = cmd.var.unapply_scaling(cmd.value.as_f64());
+    cmd.var
+        .value_type
+        .try_from_f64(raw)
+        .map_err(|e| format!("invalid value for '{}': {e}", cmd.var.canonical_path))?;
+    // Forward the original engineering value so the transport repeats the same single
+    // unscale -> strict conversion without an apply/unapply round-trip at scaled bounds.
+    Ok(cmd.clone())
 }

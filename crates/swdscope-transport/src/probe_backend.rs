@@ -1,9 +1,10 @@
 use probe_rs::probe::DebugProbeSelector;
 use probe_rs::probe::list::Lister;
-use probe_rs::{MemoryInterface, Permissions, Session};
+use probe_rs::{CoreInterface, MemoryInterface, Permissions, Session};
 use serde::{Deserialize, Serialize};
 use swdscope_core::{
-    ControlCmd, Result, ScalarValue, SwdScopeError, TerminalLine, TraceEvent, WriteCommand,
+    ControlCmd, Endianness, Result, SwdScopeError, TerminalLine, TraceEvent, WriteCommand,
+    is_peripheral_address,
 };
 
 use crate::coalescer::PlannedReadChunk;
@@ -109,10 +110,14 @@ pub struct ProbeRsBackend {
     swd_speed_khz: u32,
     rtt: Option<probe_rs::rtt::Rtt>,
     rtt_init_notice: Option<String>,
-    rtt_line_buf: String,
+    rtt_line_buf: Vec<u8>,
     rtt_buf: [u8; 2048],
     last_rtt_ch0_poll_s: f64,
     read_words_scratch: Vec<u32>,
+    /// CPU/bus byte order of the attached target. Raw memory byte reconstruction for
+    /// 16/32-bit probe-rs word reads/writes must use this, not a variable's declared type
+    /// endianness (which may intentionally differ or be mixed in a coalesced chunk).
+    target_endian: Endianness,
 }
 
 impl ProbeRsBackend {
@@ -177,6 +182,13 @@ impl ProbeRsBackend {
         let mut session = probe
             .attach(chip, Permissions::default())
             .map_err(|e| SwdScopeError::Transport(format!("Failed to attach to '{chip}': {e}")))?;
+        let target_endian = match session.core(0) {
+            Ok(mut core) => match core.endianness() {
+                Ok(probe_rs::Endian::Big) => Endianness::Big,
+                _ => Endianness::Little,
+            },
+            Err(_) => Endianness::Little,
+        };
 
         let (rtt, rtt_init_notice) = if enable_rtt {
             match session.core(0) {
@@ -213,10 +225,11 @@ impl ProbeRsBackend {
             swd_speed_khz: actual_speed,
             rtt,
             rtt_init_notice,
-            rtt_line_buf: String::new(),
+            rtt_line_buf: Vec::new(),
             rtt_buf: [0u8; 2048],
             last_rtt_ch0_poll_s: -1.0,
             read_words_scratch: Vec::with_capacity(256),
+            target_endian,
         })
     }
 }
@@ -235,6 +248,7 @@ impl TargetTransport for ProbeRsBackend {
     }
 
     fn read_memory_chunk(&mut self, chunk: &PlannedReadChunk, buf: &mut [u8]) -> Result<()> {
+        let target_endian = self.target_endian;
         let mut core = self
             .session
             .core(0)
@@ -252,7 +266,11 @@ impl TargetTransport for ProbeRsBackend {
             core.read_32(chunk.base_addr, words)
                 .map_err(|e| SwdScopeError::Transport(format!("SWD read_32 failed: {e}")))?;
             for (i, w) in words.iter().enumerate() {
-                buf[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+                let bytes = match target_endian {
+                    Endianness::Little => w.to_le_bytes(),
+                    Endianness::Big => w.to_be_bytes(),
+                };
+                buf[i * 4..(i + 1) * 4].copy_from_slice(&bytes);
             }
             return Ok(());
         }
@@ -269,13 +287,21 @@ impl TargetTransport for ProbeRsBackend {
                 let v = core.read_word_16(chunk.base_addr).map_err(|e| {
                     SwdScopeError::Transport(format!("SWD read_word_16 failed: {e}"))
                 })?;
-                buf[0..2].copy_from_slice(&v.to_le_bytes());
+                let bytes = match target_endian {
+                    Endianness::Little => v.to_le_bytes(),
+                    Endianness::Big => v.to_be_bytes(),
+                };
+                buf[0..2].copy_from_slice(&bytes);
             }
             4 if chunk.base_addr.is_multiple_of(4) => {
                 let v = core.read_word_32(chunk.base_addr).map_err(|e| {
                     SwdScopeError::Transport(format!("SWD read_word_32 failed: {e}"))
                 })?;
-                buf[0..4].copy_from_slice(&v.to_le_bytes());
+                let bytes = match target_endian {
+                    Endianness::Little => v.to_le_bytes(),
+                    Endianness::Big => v.to_be_bytes(),
+                };
+                buf[0..4].copy_from_slice(&bytes);
             }
             n => {
                 core.read_8(chunk.base_addr, &mut buf[..n])
@@ -291,17 +317,23 @@ impl TargetTransport for ProbeRsBackend {
                 cmd.var.canonical_path.clone(),
             ));
         }
+        let target_endian = self.target_endian;
         let mut core = self
             .session
             .core(0)
             .map_err(|e| SwdScopeError::Transport(format!("core(0) error: {e}")))?;
 
-        let raw_val = ScalarValue::from_f64_for_spec(
-            cmd.var.unapply_scaling(cmd.value.as_f64()),
-            cmd.var.value_type,
-        );
+        let raw_val = cmd
+            .var
+            .value_type
+            .try_from_f64(cmd.var.unapply_scaling(cmd.value.as_f64()))?;
 
         let bytes = if cmd.var.value_type.is_bitfield() {
+            if is_peripheral_address(cmd.var.address, &[]) {
+                return Err(SwdScopeError::Transport(
+                    "refusing non-atomic bitfield RMW against a peripheral/PPB register".into(),
+                ));
+            }
             // Read-Modify-Write using aligned word reads where possible (safe on 32-bit registers too!)
             let sz = cmd.var.value_type.byte_size();
             let mut existing = vec![0u8; sz];
@@ -315,13 +347,21 @@ impl TargetTransport for ProbeRsBackend {
                     let v = core.read_word_16(cmd.var.address).map_err(|e| {
                         SwdScopeError::Transport(format!("SWD RMW read_word_16 failed: {e}"))
                     })?;
-                    existing.copy_from_slice(&v.to_le_bytes());
+                    let bytes = match target_endian {
+                        Endianness::Little => v.to_le_bytes(),
+                        Endianness::Big => v.to_be_bytes(),
+                    };
+                    existing.copy_from_slice(&bytes);
                 }
                 4 if cmd.var.address.is_multiple_of(4) => {
                     let v = core.read_word_32(cmd.var.address).map_err(|e| {
                         SwdScopeError::Transport(format!("SWD RMW read_word_32 failed: {e}"))
                     })?;
-                    existing.copy_from_slice(&v.to_le_bytes());
+                    let bytes = match target_endian {
+                        Endianness::Little => v.to_le_bytes(),
+                        Endianness::Big => v.to_be_bytes(),
+                    };
+                    existing.copy_from_slice(&bytes);
                 }
                 _ => {
                     core.read_8(cmd.var.address, &mut existing).map_err(|e| {
@@ -344,13 +384,21 @@ impl TargetTransport for ProbeRsBackend {
                 .write_word_8(cmd.var.address, bytes[0])
                 .map_err(|e| SwdScopeError::Transport(format!("SWD write_word_8 failed: {e}")))?,
             2 if cmd.var.address.is_multiple_of(2) => {
-                let v = u16::from_le_bytes([bytes[0], bytes[1]]);
+                let v = match target_endian {
+                    Endianness::Little => u16::from_le_bytes([bytes[0], bytes[1]]),
+                    Endianness::Big => u16::from_be_bytes([bytes[0], bytes[1]]),
+                };
                 core.write_word_16(cmd.var.address, v).map_err(|e| {
                     SwdScopeError::Transport(format!("SWD write_word_16 failed: {e}"))
                 })?;
             }
             4 if cmd.var.address.is_multiple_of(4) => {
-                let v = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                let v = match target_endian {
+                    Endianness::Little => {
+                        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+                    }
+                    Endianness::Big => u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+                };
                 core.write_word_32(cmd.var.address, v).map_err(|e| {
                     SwdScopeError::Transport(format!("SWD write_word_32 failed: {e}"))
                 })?;
@@ -390,12 +438,17 @@ impl TargetTransport for ProbeRsBackend {
                 && let Ok(count) = ch0.read(&mut core, &mut self.rtt_buf)
                 && count > 0
             {
-                let chunk = String::from_utf8_lossy(&self.rtt_buf[..count]);
-                self.rtt_line_buf.push_str(&chunk);
-                while let Some(pos) = self.rtt_line_buf.find('\n') {
-                    let line = self.rtt_line_buf[..pos].trim_end_matches('\r').to_string();
-                    self.rtt_line_buf.drain(..=pos);
-                    if !line.is_empty() {
+                self.rtt_line_buf.extend_from_slice(&self.rtt_buf[..count]);
+                while let Some(pos) = self.rtt_line_buf.iter().position(|&b| b == b'\n') {
+                    let mut line_bytes: Vec<u8> = self.rtt_line_buf.drain(..=pos).collect();
+                    if line_bytes.last() == Some(&b'\n') {
+                        line_bytes.pop();
+                    }
+                    if line_bytes.last() == Some(&b'\r') {
+                        line_bytes.pop();
+                    }
+                    let line = String::from_utf8_lossy(&line_bytes).into_owned();
+                    if !line.trim().is_empty() {
                         logs.push(TerminalLine {
                             timestamp_s: now_s,
                             source: "RTT Ch0".into(),

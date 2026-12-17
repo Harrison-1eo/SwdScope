@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use swdscope_core::{
     ControlCmd, Endianness, LazyArrayDesc, MemoryRegion, MemoryRegionKind, Result, ScalarSpec,
-    ScalarValue, SwdScopeError, SymbolNode, SymbolNodeKind, SymbolTable, TerminalLine, TraceEvent,
+    SwdScopeError, SymbolNode, SymbolNodeKind, SymbolTable, TerminalLine, TraceEvent,
     TraceEventKind, WatchVariable, WriteCommand,
 };
 
@@ -860,9 +860,10 @@ impl MockFocMotorTarget {
             dst.copy_from_slice(&self.flash[off..off + dst.len()]);
             return Ok(());
         }
-        // Gracefully return zeroed bytes for out-of-range test addresses instead of crashing demo
-        dst.fill(0);
-        Ok(())
+        Err(SwdScopeError::Transport(format!(
+            "Mock read outside simulated 64KB SRAM / 4KB Flash at 0x{addr:08X} (len {})",
+            dst.len()
+        )))
     }
 
     fn write_raw(&mut self, addr: u64, src: &[u8]) -> Result<()> {
@@ -904,10 +905,10 @@ impl TargetTransport for MockFocMotorTarget {
                 cmd.var.canonical_path.clone(),
             ));
         }
-        let raw_val = ScalarValue::from_f64_for_spec(
-            cmd.var.unapply_scaling(cmd.value.as_f64()),
-            cmd.var.value_type,
-        );
+        let raw_val = cmd
+            .var
+            .value_type
+            .try_from_f64(cmd.var.unapply_scaling(cmd.value.as_f64()))?;
         let bytes = if cmd.var.value_type.is_bitfield() {
             let mut existing = vec![0u8; cmd.var.value_type.byte_size()];
             self.read_raw(cmd.var.address, &mut existing)?;
@@ -919,7 +920,16 @@ impl TargetTransport for MockFocMotorTarget {
                 .value_type
                 .encode_to_bytes(raw_val, cmd.var.endian)?
         };
-        self.write_raw(cmd.var.address, &bytes)
+        let target_iq_addr = SRAM_BASE + self.offsets.foc0_target_iq as u64;
+        self.write_raw(cmd.var.address, &bytes)?;
+        // A manual write to target_iq must stick; otherwise the demo's 0.8s auto-step
+        // cycle would overwrite the user's tuning command almost immediately.
+        if cmd.var.address == target_iq_addr {
+            let o = self.offsets.clone();
+            self.auto_step_cycle = false;
+            self.sram[o.step_enable] = 0;
+        }
+        Ok(())
     }
 
     fn poll_auxiliary(
@@ -1018,7 +1028,7 @@ impl TargetTransport for MockFocMotorTarget {
 mod tests {
     use super::*;
     use crate::coalescer::{build_read_plan, extract_samples_from_chunk};
-    use swdscope_core::{ActiveVar, VariableId};
+    use swdscope_core::{ActiveVar, ScalarValue, VariableId};
 
     #[test]
     fn mock_foc_physics_responds_to_live_pid_tuning_writes() {
