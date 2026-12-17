@@ -1,20 +1,19 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use swdscope_core::{
     ActiveVar, ControlCmd, ScalarValue, SymbolTable, TraceEvent, TriggerCondition, TriggerConfig,
-    TriggerMode, VariableId, WriteCommand,
+    TriggerMode, VariableId, WatchVariable, WriteCommand, is_write_permitted,
 };
 use swdscope_elf::parse_elf_file;
 use swdscope_protocol::{TargetSdkDecoder, TargetSdkPacket};
 use swdscope_timeseries::{
-    ChannelBuffer, TriggerEngine, compute_waveform_stats, lttb_downsample_buffer,
+    ChannelBuffer, TriggerEngine, compute_waveform_stats_with_step, lttb_downsample_slices,
 };
-use swdscope_trace::write_pftrace_file;
 use swdscope_transport::{
     MockFocMotorTarget, ProbeRsBackend, TargetTransport, build_read_plan,
     extract_samples_from_chunk,
@@ -22,6 +21,10 @@ use swdscope_transport::{
 
 const MAX_MCP_CONTENT_LENGTH: usize = 16 * 1024 * 1024; // 16 MiB DoS cap
 const MAX_CAPTURE_VARIABLES: usize = 64;
+/// Maximum total per-variable sample cells across one MCP capture (~64 MiB at 16 B/cell).
+const MAX_CAPTURE_CELLS: usize = 4_000_000;
+const MAX_SYMBOL_LIMIT: usize = 1000;
+const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
 
 /// Configuration for launching `swdscope --mcp`.
 #[derive(Debug, Clone, Default)]
@@ -34,6 +37,7 @@ pub struct McpServerConfig {
 
 /// Partial trigger schema accepted by `capture_waveform_stats` (all fields optional with sensible defaults).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct McpTriggerParams {
     #[serde(default)]
     mode: TriggerMode,
@@ -41,7 +45,7 @@ struct McpTriggerParams {
     condition: TriggerCondition,
     #[serde(default)]
     source_path: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_level")]
     level: f64,
     #[serde(default = "default_hyst")]
     hysteresis: f64,
@@ -49,8 +53,15 @@ struct McpTriggerParams {
     pre_trigger_ratio: f64,
     #[serde(default = "default_win_s")]
     window_seconds: f64,
+    #[serde(default = "default_window_band")]
+    window_band: f64,
+    #[serde(default = "default_auto_timeout_ms")]
+    auto_timeout_ms: u64,
 }
 
+fn default_level() -> f64 {
+    4.5
+}
 fn default_hyst() -> f64 {
     0.05
 }
@@ -60,6 +71,52 @@ fn default_pre() -> f64 {
 fn default_win_s() -> f64 {
     0.20
 }
+fn default_window_band() -> f64 {
+    0.5
+}
+fn default_auto_timeout_ms() -> u64 {
+    150
+}
+
+impl McpTriggerParams {
+    fn validate(&self) -> Result<()> {
+        if !self.level.is_finite()
+            || !self.hysteresis.is_finite()
+            || self.hysteresis < 0.0
+            || self.hysteresis > 1_000_000.0
+        {
+            bail!("trigger level/hysteresis must be finite (hysteresis within 0..=1e6)");
+        }
+        if !self.window_band.is_finite() || self.window_band < 0.0 || self.window_band > 1e6 {
+            bail!("trigger window_band must be finite and within 0..=1e6");
+        }
+        if !self.pre_trigger_ratio.is_finite() || !(0.05..=0.90).contains(&self.pre_trigger_ratio) {
+            bail!("trigger pre_trigger_ratio must be within 0.05..=0.90");
+        }
+        if !self.window_seconds.is_finite() || !(0.005..=5.0).contains(&self.window_seconds) {
+            bail!("trigger window_seconds must be within 0.005..=5.0");
+        }
+        if !(1..=60_000).contains(&self.auto_timeout_ms) {
+            bail!("trigger auto_timeout_ms must be within 1..=60000");
+        }
+        Ok(())
+    }
+
+    fn to_trigger_config(&self, source_path: Option<String>) -> TriggerConfig {
+        TriggerConfig {
+            enabled: true,
+            mode: self.mode,
+            condition: self.condition,
+            source_path,
+            level: self.level,
+            window_band: self.window_band,
+            hysteresis: self.hysteresis,
+            pre_trigger_ratio: self.pre_trigger_ratio,
+            window_seconds: self.window_seconds,
+            auto_timeout_ms: self.auto_timeout_ms,
+        }
+    }
+}
 
 /// Standard JSON-RPC 2.0 MCP Server exposing SwdScope symbol inspection,
 /// waveform/step-response capture, live RAM parameter tuning, and Perfetto trace export.
@@ -67,16 +124,6 @@ pub struct McpServer {
     symbol_table: Arc<SymbolTable>,
     transport: Box<dyn TargetTransport>,
     is_mock: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct JsonRpcRequest {
-    #[allow(dead_code)]
-    jsonrpc: Option<String>,
-    id: Option<Value>,
-    method: String,
-    #[serde(default)]
-    params: Value,
 }
 
 #[derive(Debug, Serialize)]
@@ -95,8 +142,28 @@ struct JsonRpcError {
     message: String,
 }
 
+fn rpc_error(id: Value, code: i64, message: String) -> Value {
+    serde_json::to_value(JsonRpcResponse {
+        jsonrpc: "2.0",
+        id,
+        result: None,
+        error: Some(JsonRpcError { code, message }),
+    })
+    .unwrap()
+}
+
 impl McpServer {
     pub fn new(cfg: McpServerConfig) -> Result<Self> {
+        if cfg.chip.is_some() && cfg.elf_path.is_none() {
+            bail!(
+                "hardware MCP mode (--chip) requires --elf <matching firmware.elf>; refusing to use the built-in mock symbol table against a physical target"
+            );
+        }
+        if cfg.probe_selector.is_some() && cfg.chip.is_none() {
+            bail!(
+                "--probe selects a physical SWD probe and requires --chip <target> (use --chip with --elf for hardware MCP mode)"
+            );
+        }
         let symbol_table = if let Some(path) = cfg.elf_path.as_deref() {
             Arc::new(parse_elf_file(path)?)
         } else {
@@ -136,43 +203,73 @@ impl McpServer {
 
     /// Processes a single JSON-RPC 2.0 request and returns `Some(response)` (or `None` for notifications).
     pub fn handle_message(&mut self, raw_json: &str) -> Option<Value> {
-        let req: JsonRpcRequest = match serde_json::from_str(raw_json) {
-            Ok(r) => r,
+        let value: Value = match serde_json::from_str(raw_json) {
+            Ok(v) => v,
             Err(e) => {
-                return Some(
-                    serde_json::to_value(JsonRpcResponse {
-                        jsonrpc: "2.0",
-                        id: Value::Null,
-                        result: None,
-                        error: Some(JsonRpcError {
-                            code: -32700,
-                            message: format!("Parse error: {e}"),
-                        }),
-                    })
-                    .unwrap(),
-                );
+                return Some(rpc_error(Value::Null, -32700, format!("Parse error: {e}")));
             }
         };
-
-        // Notifications have no `id` and expect no reply.
-        let id = req.id?;
-
-        let response = match req.method.as_str() {
-            "initialize" => JsonRpcResponse {
-                jsonrpc: "2.0",
+        let Some(obj) = value.as_object() else {
+            return Some(rpc_error(Value::Null, -32600, "Invalid Request".into()));
+        };
+        let id_present = obj.contains_key("id");
+        let id = obj.get("id").cloned().unwrap_or(Value::Null);
+        if let Some(id) = obj.get("id")
+            && !(id.is_string() || id.is_number() || id.is_null())
+        {
+            return Some(rpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: id must be a string, number, or null".into(),
+            ));
+        }
+        if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Some(rpc_error(
                 id,
-                result: Some(json!({
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {
-                        "tools": {}
-                    },
-                    "serverInfo": {
-                        "name": "swdscope",
-                        "version": env!("CARGO_PKG_VERSION")
-                    }
-                })),
-                error: None,
-            },
+                -32600,
+                "Invalid Request: jsonrpc must be \"2.0\"".into(),
+            ));
+        }
+        let Some(method) = obj.get("method").and_then(Value::as_str) else {
+            return Some(rpc_error(
+                id,
+                -32600,
+                "Invalid Request: missing method".into(),
+            ));
+        };
+        // Notifications have no `id` and expect no reply.
+        if !id_present {
+            return None;
+        }
+        let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        let response = match method {
+            "initialize" => {
+                let requested = params
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .unwrap_or("2024-11-05");
+                let negotiated = if SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
+                    requested
+                } else {
+                    "2025-06-18"
+                };
+                JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id,
+                    result: Some(json!({
+                        "protocolVersion": negotiated,
+                        "capabilities": {
+                            "tools": {}
+                        },
+                        "serverInfo": {
+                            "name": "swdscope",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    })),
+                    error: None,
+                }
+            }
             "ping" => JsonRpcResponse {
                 jsonrpc: "2.0",
                 id,
@@ -186,9 +283,24 @@ impl McpServer {
                 error: None,
             },
             "tools/call" => {
-                let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
-                let args = req
-                    .params
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                if name.is_empty() {
+                    return Some(rpc_error(
+                        id,
+                        -32602,
+                        "Invalid params: tools/call requires a tool name".into(),
+                    ));
+                }
+                if !matches!(
+                    name,
+                    "list_firmware_symbols"
+                        | "capture_waveform_stats"
+                        | "write_variable"
+                        | "export_perfetto_trace"
+                ) {
+                    return Some(rpc_error(id, -32602, format!("Unknown tool: {name}")));
+                }
+                let args = params
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
@@ -237,45 +349,64 @@ impl McpServer {
         json!([
             {
                 "name": "list_firmware_symbols",
-                "description": "Parse an ELF firmware binary (or the built-in virtual FOC motor when elf_path is omitted or 'mock') and list observable RAM/Flash variables matching an optional filter.",
+                "description": "List observable RAM/Flash variables matching an optional filter. In mock mode elf_path may point to another ELF or 'mock'; in hardware mode the symbol table is locked to the startup --elf.",
                 "inputSchema": {
                     "type": "object",
+                    "additionalProperties": false,
                     "properties": {
-                        "elf_path": { "type": "string", "description": "Optional path to .elf binary (or 'mock')" },
+                        "elf_path": { "type": "string", "description": "Mock mode only: path to .elf binary (or 'mock')" },
                         "filter": { "type": "string", "description": "Case-insensitive substring filter" },
-                        "limit": { "type": "integer", "description": "Maximum symbols returned (default 100)" }
+                        "limit": { "type": "integer", "minimum": 1, "maximum": MAX_SYMBOL_LIMIT, "description": "Maximum symbols returned (1..=1000, default 100)" }
                     }
                 }
             },
             {
                 "name": "capture_waveform_stats",
-                "description": "Sample target variables via coalesced reads, compute mean/min/max/peak-to-peak/RMS/rise_time/overshoot_pct/settling_time/dominant FFT peak, and return LTTB-downsampled CSV.",
+                "description": "Sample target variables via coalesced reads and compute mean/min/max/peak-to-peak/RMS/dominant FFT peak. If step_target_iq is provided, step metrics (rise_time, overshoot_pct, settling_time_s) are computed relative to the step/trigger instant. CSV is a time-aligned table with at most downsample_points rows (LTTB-selected on the primary variable).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["variables"],
+                    "additionalProperties": false,
                     "properties": {
                         "variables": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Canonical symbol paths (max 64, e.g. ['g_motor_ctrl.foc[0].i_q'])"
+                            "minItems": 1,
+                            "maxItems": MAX_CAPTURE_VARIABLES,
+                            "description": "Canonical symbol paths (1..=64, e.g. ['g_motor_ctrl.foc[0].i_q'])"
                         },
-                        "duration_ms": { "type": "integer", "description": "Capture duration in milliseconds (default 350)" },
-                        "poll_rate_hz": { "type": "integer", "description": "Sampling rate in Hz (default 1000)" },
-                        "step_target_iq": { "type": "number", "description": "Optional step excitation target_iq (for closed-loop PID tuning)" },
-                        "downsample_points": { "type": "integer", "description": "Max LTTB CSV points per series (default 64)" },
+                        "duration_ms": { "type": "integer", "minimum": 10, "maximum": 10000, "description": "Capture duration / trigger-wait budget in milliseconds (default 350). Triggered captures may continue past this budget until the post-trigger window completes." },
+                        "poll_rate_hz": { "type": "integer", "minimum": 50, "maximum": 20000, "description": "Sampling rate in Hz (default 1000)" },
+                        "step_target_iq": { "type": "number", "description": "Optional step target for closed-loop PID tuning. Mock mode drives the virtual FOC motor; hardware mode writes this value to step_variable and writes step_baseline before capture." },
+                        "step_variable": { "type": "string", "description": "Hardware mode only: canonical path of the target variable receiving the step (defaults to g_motor_ctrl.foc[0].target_iq if that symbol exists)." },
+                        "step_baseline": { "type": "number", "description": "Value written to step_variable before capture/trigger in hardware mode (default 0)." },
+                        "downsample_points": { "type": "integer", "minimum": 8, "maximum": 2048, "description": "Maximum CSV rows (8..=2048, default 64)" },
                         "trigger": {
                             "type": "object",
-                            "description": "Optional software trigger config (level, condition, mode, source_path, window_seconds)"
+                            "additionalProperties": false,
+                            "description": "Optional software trigger config. source_path defaults to the first variable in `variables`.",
+                            "properties": {
+                                "mode": { "type": "string", "enum": ["auto", "normal", "single"] },
+                                "condition": { "type": "string", "enum": ["rising", "falling", "either", "window_enter", "window_exit"] },
+                                "source_path": { "type": "string" },
+                                "level": { "type": "number" },
+                                "window_band": { "type": "number" },
+                                "hysteresis": { "type": "number" },
+                                "pre_trigger_ratio": { "type": "number" },
+                                "window_seconds": { "type": "number" },
+                                "auto_timeout_ms": { "type": "integer" }
+                            }
                         }
                     }
                 }
             },
             {
                 "name": "write_variable",
-                "description": "Live-write a scalar or bitfield variable directly into target MCU RAM (e.g. PID kp/ki/kd) without halting execution.",
+                "description": "Live-write a scalar or bitfield variable directly into target MCU RAM (e.g. PID kp/ki/kd) without halting execution. Values must be finite and within the variable type range; out-of-range values are rejected rather than clamped. Bitfield writes are non-atomic RMW.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["canonical_path", "value"],
+                    "additionalProperties": false,
                     "properties": {
                         "canonical_path": { "type": "string" },
                         "value": { "type": "number" }
@@ -284,12 +415,13 @@ impl McpServer {
             },
             {
                 "name": "export_perfetto_trace",
-                "description": "Capture RTOS/ISR & variable counter events and write a Perfetto .pftrace protobuf file (must end with .pftrace without '..' traversal).",
+                    "description": "Capture RTOS/ISR & variable counter events and write a new Perfetto .pftrace protobuf file inside the current working directory. Requires target-SDK trace packets (or mock mode), refuses to overwrite existing files, and refuses to write when no events were captured.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["output_path"],
+                    "additionalProperties": false,
                     "properties": {
-                        "output_path": { "type": "string" },
+                        "output_path": { "type": "string", "description": "New relative path inside the current working directory ending with .pftrace (no absolute paths, '..', symlinks, Windows device names, or alternate data streams; existing files are not overwritten)." },
                         "duration_ms": { "type": "integer", "description": "Trace duration in ms (default 200)" }
                     }
                 }
@@ -310,21 +442,28 @@ impl McpServer {
     fn tool_list_symbols(&mut self, args: Value) -> Result<Value> {
         let elf_path = args.get("elf_path").and_then(Value::as_str);
         let filter = args.get("filter").and_then(Value::as_str).unwrap_or("");
-        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(100)
+            .clamp(1, MAX_SYMBOL_LIMIT as u64) as usize;
 
         if let Some(p) = elf_path {
+            if !self.is_mock {
+                bail!(
+                    "list_firmware_symbols cannot switch ELF in hardware mode; restart the MCP server with the desired --elf"
+                );
+            }
             if p.eq_ignore_ascii_case("mock") || p.is_empty() {
                 self.symbol_table = Arc::new(MockFocMotorTarget::build_symbol_table());
             } else {
                 let parsed = parse_elf_file(Path::new(p))?;
                 self.symbol_table = Arc::new(parsed);
             }
-            if self.is_mock {
-                let mut mock = MockFocMotorTarget::from_symbol_table(&self.symbol_table);
-                mock.set_auto_step_cycle(false);
-                mock.set_glitch_enabled(false);
-                self.transport = Box::new(mock);
-            }
+            let mut mock = MockFocMotorTarget::from_symbol_table(&self.symbol_table);
+            mock.set_auto_step_cycle(false);
+            mock.set_glitch_enabled(false);
+            self.transport = Box::new(mock);
         }
 
         let matches = self.symbol_table.filter_scalars(filter, limit);
@@ -367,8 +506,22 @@ impl McpServer {
         if var.read_only {
             anyhow::bail!("variable '{path}' is read-only");
         }
+        if !is_write_permitted(
+            var.address,
+            var.value_type.byte_size(),
+            &self.symbol_table.memory_regions,
+        ) {
+            anyhow::bail!("variable '{path}' overlaps a declared read-only memory region");
+        }
+        let raw = var.unapply_scaling(val);
+        let typed = var
+            .value_type
+            .try_from_f64(raw)
+            .map_err(|e| anyhow::anyhow!("invalid value for '{path}': {e}"))?;
+        let expected = var.apply_scaling(typed.as_f64());
 
-        // Pass engineering float directly; transport unscales before integer clamping.
+        // Send the original engineering value; the transport performs the same single
+        // unscale -> strict typed conversion, avoiding double-rounding at scaled boundaries.
         self.transport.write_variable(&WriteCommand {
             var: var.clone(),
             value: ScalarValue::Float(val),
@@ -384,58 +537,142 @@ impl McpServer {
             1024,
             &self.symbol_table.memory_regions,
         );
-        let readback = if let Some(chunk) = plan.first() {
+        let readback_sample = if let Some(chunk) = plan.first() {
             let mut buf = vec![0u8; chunk.byte_len];
             self.transport.read_memory_chunk(chunk, &mut buf)?;
-            extract_samples_from_chunk(chunk, &buf)?
-                .first()
-                .map(|p| p.value)
-                .unwrap_or(val)
+            extract_samples_from_chunk(chunk, &buf)?.into_iter().next()
         } else {
-            val
+            None
         };
+        let readback = readback_sample.as_ref().map(|p| p.value);
+        // Compare decoded typed values, not floats with a loose relative tolerance: integer,
+        // bool and bitfield readbacks must be exact (and f32/f64 round-trip exactly here).
+        let verified = readback_sample.as_ref().is_some_and(|p| p.raw == typed);
 
         Ok(json!({
             "canonical_path": path,
             "address": format!("0x{:08X}", var.address),
-            "written": val,
+            "written": expected,
             "readback": readback,
+            "verified": verified,
             "non_atomic_rmw": var.value_type.is_bitfield()
         }))
     }
 
+    fn prepare_hardware_step(
+        &self,
+        explicit_var: Option<&str>,
+        step_target: f64,
+        step_baseline: f64,
+    ) -> Result<(WatchVariable, ScalarValue, ScalarValue)> {
+        let path = match explicit_var {
+            Some(p) => p.to_string(),
+            None => {
+                let default = "g_motor_ctrl.foc[0].target_iq";
+                if self.symbol_table.resolve_path(default).is_some() {
+                    default.to_string()
+                } else {
+                    bail!(
+                        "step_target_iq on hardware requires step_variable (symbol '{default}' was not found)"
+                    );
+                }
+            }
+        };
+        let var = self
+            .symbol_table
+            .resolve_path(&path)
+            .ok_or_else(|| anyhow::anyhow!("step_variable '{path}' not found"))?;
+        if var.read_only {
+            bail!("step_variable '{path}' is read-only");
+        }
+        if !is_write_permitted(
+            var.address,
+            var.value_type.byte_size(),
+            &self.symbol_table.memory_regions,
+        ) {
+            bail!("step_variable '{path}' overlaps a declared read-only memory region");
+        }
+        var.value_type
+            .try_from_f64(var.unapply_scaling(step_baseline))
+            .map_err(|e| anyhow::anyhow!("invalid step_baseline for '{path}': {e}"))?;
+        var.value_type
+            .try_from_f64(var.unapply_scaling(step_target))
+            .map_err(|e| anyhow::anyhow!("invalid step_target_iq for '{path}': {e}"))?;
+        Ok((
+            var.clone(),
+            // Keep the original engineering values: transports apply unscale -> validate ->
+            // encode once, avoiding double-rounding at scaled integer boundaries.
+            ScalarValue::Float(step_baseline),
+            ScalarValue::Float(step_target),
+        ))
+    }
+
     fn tool_capture_waveform_stats(&mut self, args: Value) -> Result<Value> {
-        let var_paths: Vec<String> = args
+        let raw_paths = args
             .get("variables")
             .and_then(Value::as_array)
-            .ok_or_else(|| anyhow::anyhow!("missing 'variables' string array"))?
-            .iter()
-            .filter_map(|v| v.as_str().map(ToString::to_string))
-            .collect();
+            .ok_or_else(|| anyhow::anyhow!("missing 'variables' string array"))?;
+        let mut var_paths: Vec<String> = Vec::with_capacity(raw_paths.len());
+        for v in raw_paths {
+            let s = v
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("variables must contain only strings"))?;
+            if var_paths.iter().any(|existing| existing == s) {
+                bail!("duplicate variable '{s}' in variables array");
+            }
+            var_paths.push(s.to_string());
+        }
         if var_paths.is_empty() {
-            anyhow::bail!("variables array must not be empty");
+            bail!("variables array must not be empty");
         }
         if var_paths.len() > MAX_CAPTURE_VARIABLES {
-            anyhow::bail!("too many variables requested (max {MAX_CAPTURE_VARIABLES})");
+            bail!("too many variables requested (max {MAX_CAPTURE_VARIABLES})");
         }
 
-        let duration_ms = args
-            .get("duration_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(350)
-            .clamp(10, 10_000);
-        let poll_rate_hz = args
-            .get("poll_rate_hz")
-            .and_then(Value::as_u64)
-            .unwrap_or(1000)
-            .clamp(50, 20_000);
-        let downsample_pts = args
-            .get("downsample_points")
-            .and_then(Value::as_u64)
-            .unwrap_or(64)
-            .clamp(8, 2048) as usize;
+        let arg_u64 = |name: &str, default: u64, min: u64, max: u64| -> Result<u64> {
+            let raw = match args.get(name) {
+                None | Some(Value::Null) => default,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| anyhow::anyhow!("'{name}' must be a non-negative integer"))?,
+            };
+            if raw < min || raw > max {
+                bail!("'{name}' must be within {min}..={max}");
+            }
+            Ok(raw)
+        };
+        let duration_ms = arg_u64("duration_ms", 350, 10, 10_000)?;
+        let poll_rate_hz = arg_u64("poll_rate_hz", 1000, 50, 20_000)?;
+        let downsample_pts = arg_u64("downsample_points", 64, 8, 2048)? as usize;
 
-        let step_target_iq = args.get("step_target_iq").and_then(Value::as_f64);
+        let mut step_target_iq: Option<f64> = None;
+        if let Some(v) = args.get("step_target_iq").filter(|v| !v.is_null()) {
+            let n = v
+                .as_f64()
+                .filter(|n| n.is_finite() && (-1e6..=1e6).contains(n))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("step_target_iq must be a finite number within +-1e6")
+                })?;
+            step_target_iq = Some(n);
+        }
+        let step_baseline = match args.get("step_baseline").filter(|v| !v.is_null()) {
+            None => 0.0,
+            Some(v) => v
+                .as_f64()
+                .filter(|n| n.is_finite() && (-1e6..=1e6).contains(n))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("step_baseline must be a finite number within +-1e6")
+                })?,
+        };
+        let step_variable_arg = args.get("step_variable").and_then(Value::as_str);
+        if step_target_iq.is_none() && step_variable_arg.is_some() {
+            bail!("step_variable requires step_target_iq");
+        }
+        if step_target_iq.is_none() && args.get("step_baseline").filter(|v| !v.is_null()).is_some()
+        {
+            bail!("step_baseline requires step_target_iq");
+        }
+
         let mut active_vars = Vec::with_capacity(var_paths.len());
         for (idx, p) in var_paths.iter().enumerate() {
             let v = self
@@ -451,68 +688,131 @@ impl McpServer {
         let plan = build_read_plan(&active_vars, 64, 1024, &self.symbol_table.memory_regions);
         let max_chunk = plan.iter().map(|c| c.byte_len).max().unwrap_or(64);
         let mut read_buf = vec![0u8; max_chunk];
-
-        let total_steps = ((duration_ms as f64 / 1000.0) * poll_rate_hz as f64).round() as usize;
         let dt_s = 1.0 / poll_rate_hz as f64;
+        let requested_steps = ((duration_ms as f64 / 1000.0) * poll_rate_hz as f64)
+            .round()
+            .max(1.0) as usize;
 
-        let mut buffers: Vec<ChannelBuffer> = (0..active_vars.len())
-            .map(|_| ChannelBuffer::with_capacity(total_steps.next_power_of_two().max(64)))
-            .collect();
-
-        // Optional partial software trigger config
-        let mut pre_trigger_delay_steps: usize = 0;
-        let mut trigger_engine = if let Some(t_val) = args.get("trigger") {
+        let mut trigger_engine = None;
+        let mut prefill_steps = 0usize;
+        let mut post_steps = 0usize;
+        if let Some(t_val) = args.get("trigger").filter(|v| !v.is_null()) {
             let p: McpTriggerParams = serde_json::from_value(t_val.clone())
                 .map_err(|e| anyhow::anyhow!("invalid trigger object: {e}"))?;
-            let cfg = TriggerConfig {
-                enabled: true,
-                mode: p.mode,
-                condition: p.condition,
-                source_path: p.source_path.clone(),
-                level: p.level,
-                hysteresis: p.hysteresis,
-                pre_trigger_ratio: p.pre_trigger_ratio,
-                window_seconds: p.window_seconds,
-                ..Default::default()
+            p.validate()?;
+            let (source_path, source_idx) = match p.source_path.as_deref() {
+                Some(sp) => {
+                    let idx = var_paths.iter().position(|vp| vp == sp).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "trigger.source_path '{sp}' is not one of the captured variables"
+                        )
+                    })?;
+                    (sp.to_string(), idx)
+                }
+                None => (var_paths[0].clone(), 0),
             };
-            let pre_s = cfg.window_seconds.max(1e-3) * cfg.pre_trigger_ratio.clamp(0.05, 0.90);
-            pre_trigger_delay_steps = ((pre_s * poll_rate_hz as f64).ceil() as usize) + 2;
-            let src_id = cfg
-                .source_path
-                .as_ref()
-                .and_then(|sp| var_paths.iter().position(|vp| vp == sp))
-                .map(|i| VariableId(i as u32))
-                .or(Some(VariableId(0)));
-            Some(TriggerEngine::new(cfg, src_id))
+            let cfg = p.to_trigger_config(Some(source_path));
+            let pre_s = cfg.window_seconds * cfg.pre_trigger_ratio;
+            let post_s = cfg.window_seconds * (1.0 - cfg.pre_trigger_ratio);
+            let prefill_transition_steps = ((pre_s * poll_rate_hz as f64).ceil() as usize).max(1);
+            prefill_steps = prefill_transition_steps.saturating_add(2);
+            post_steps = (post_s * poll_rate_hz as f64).ceil() as usize + 2;
+            trigger_engine = Some(TriggerEngine::new(cfg, Some(VariableId(source_idx as u32))));
+        }
+        let trigger_configured = trigger_engine.is_some();
+        let step_at = if trigger_configured {
+            prefill_steps.saturating_sub(2)
+        } else {
+            0
+        };
+        // With a trigger, allow the requested duration as trigger-wait budget after pre-fill,
+        // then continue until the post-trigger snapshot is actually latched.
+        let max_steps = if trigger_configured {
+            prefill_steps
+                .saturating_add(requested_steps)
+                .saturating_add(post_steps)
+                .saturating_add(4)
+        } else {
+            requested_steps
+        };
+        if max_steps > 2_000_000 || max_steps.saturating_mul(var_paths.len()) > MAX_CAPTURE_CELLS {
+            bail!(
+                "capture too large ({} steps x {} variables); lower duration_ms/poll_rate_hz or capture fewer variables",
+                max_steps,
+                var_paths.len()
+            );
+        }
+        let buffer_capacity = max_steps.next_power_of_two().max(64);
+        let mut buffers: Vec<ChannelBuffer> = (0..active_vars.len())
+            .map(|_| ChannelBuffer::with_capacity(buffer_capacity))
+            .collect();
+
+        let hardware_step = if !self.is_mock {
+            match step_target_iq {
+                Some(target) => {
+                    Some(self.prepare_hardware_step(step_variable_arg, target, step_baseline)?)
+                }
+                None => None,
+            }
         } else {
             None
         };
-
-        // If step excitation is requested without a trigger, fire immediately;
-        // with a trigger, hold at 0A during pre-trigger fill and fire the step right once armed!
-        if let Some(step_iq) = step_target_iq {
-            if trigger_engine.is_some() {
+        let write_step_value =
+            |transport: &mut Box<dyn TargetTransport>, var: &WatchVariable, eng: ScalarValue| {
+                transport.write_variable(&WriteCommand {
+                    var: var.clone(),
+                    value: eng,
+                })
+            };
+        let mut step_applied = false;
+        let mut step_time_abs: Option<f64> = None;
+        if let Some(target) = step_target_iq {
+            if self.is_mock {
+                let initial = if trigger_configured {
+                    0.0
+                } else {
+                    target as f32
+                };
                 self.transport
-                    .handle_special_cmd(&ControlCmd::TriggerStepResponse { target_iq: 0.0 });
-            } else {
-                self.transport
-                    .handle_special_cmd(&ControlCmd::TriggerStepResponse {
-                        target_iq: step_iq as f32,
-                    });
+                    .handle_special_cmd(&ControlCmd::TriggerStepResponse { target_iq: initial });
+                if !trigger_configured {
+                    step_applied = true;
+                    step_time_abs = Some(0.0);
+                }
+            } else if let Some((var, baseline, _)) = &hardware_step {
+                let value = if trigger_configured {
+                    baseline
+                } else {
+                    &hardware_step.as_ref().unwrap().2
+                };
+                write_step_value(&mut self.transport, var, *value)?;
+                if !trigger_configured {
+                    step_applied = true;
+                    step_time_abs = Some(0.0);
+                }
             }
         }
 
         let mut triggered = false;
+        let mut steps_run = 0usize;
         let start_wall = std::time::Instant::now();
-        for step in 0..total_steps {
-            if let Some(step_iq) = step_target_iq
-                && trigger_engine.is_some()
-                && step == pre_trigger_delay_steps
+        while steps_run < max_steps {
+            let step = steps_run;
+            if trigger_configured
+                && step == step_at
+                && let Some(target) = step_target_iq
             {
-                self.transport
-                    .handle_special_cmd(&ControlCmd::TriggerStepResponse {
-                        target_iq: step_iq as f32,
-                    });
+                if self.is_mock {
+                    self.transport
+                        .handle_special_cmd(&ControlCmd::TriggerStepResponse {
+                            target_iq: target as f32,
+                        });
+                    step_time_abs = Some(step as f64 * dt_s);
+                } else if let Some((var, _, target_value)) = &hardware_step {
+                    write_step_value(&mut self.transport, var, *target_value)?;
+                    step_time_abs = Some(start_wall.elapsed().as_secs_f64());
+                }
+                step_applied = true;
             }
             let t_s = if self.is_mock {
                 self.transport.tick(dt_s);
@@ -541,76 +841,72 @@ impl McpServer {
                     triggered = true;
                 }
             }
+            steps_run += 1;
+            if triggered {
+                break;
+            }
 
             if !self.is_mock {
-                let target_elapsed = std::time::Duration::from_secs_f64((step + 1) as f64 * dt_s);
+                let target_elapsed = std::time::Duration::from_secs_f64(steps_run as f64 * dt_s);
                 if let Some(rem) = target_elapsed.checked_sub(start_wall.elapsed()) {
                     std::thread::sleep(rem);
                 }
             }
         }
 
-        let mut stats_map = serde_json::Map::new();
-        let mut csv_lines = vec![format!("time_s,{}", var_paths.join(","))];
-
-        // If a trigger snapshot was captured, report stats & CSV aligned to that trigger window!
-        if let Some(snap) = trigger_engine
+        let snapshot = trigger_engine
             .as_ref()
             .and_then(|t| t.latest_snapshot())
             .filter(|_| triggered)
-        {
+            .cloned();
+        let mut stats_map = serde_json::Map::new();
+        let mut series: Vec<(String, Vec<[f64; 2]>)> = Vec::with_capacity(var_paths.len());
+        // Step metrics must be anchored at the actual write instant, not the trigger instant
+        // (the trigger may fire before or after the step). Snapshot channel times are relative
+        // to `snapshot.trigger_time_s`.
+        let step_time_for_stats = if step_applied {
+            step_time_abs.map(|abs| abs - snapshot.as_ref().map_or(0.0, |snap| snap.trigger_time_s))
+        } else {
+            None
+        };
+
+        if let Some(snap) = snapshot {
             for (idx, path) in var_paths.iter().enumerate() {
-                if let Some(pts) = snap.channels.get(&VariableId(idx as u32)) {
-                    let ts: Vec<f64> = pts.iter().map(|p| p[0]).collect();
-                    let ys: Vec<f64> = pts.iter().map(|p| p[1]).collect();
-                    if let Some(st) = compute_waveform_stats(&ts, &ys) {
-                        stats_map.insert(path.clone(), serde_json::to_value(st)?);
-                    }
+                let pts = snap
+                    .channels
+                    .get(&VariableId(idx as u32))
+                    .cloned()
+                    .unwrap_or_default();
+                let ts: Vec<f64> = pts.iter().map(|p| p[0]).collect();
+                let ys: Vec<f64> = pts.iter().map(|p| p[1]).collect();
+                if let Some(st) = compute_waveform_stats_with_step(&ts, &ys, step_time_for_stats) {
+                    stats_map.insert(path.clone(), serde_json::to_value(st)?);
                 }
-            }
-            if let Some(primary) = snap.channels.get(&VariableId(0)) {
-                let step_stride = (primary.len() / downsample_pts.max(1)).max(1);
-                for (i, pt) in primary.iter().enumerate().step_by(step_stride) {
-                    let mut row = format!("{:.6}", pt[0]);
-                    for idx in 0..var_paths.len() {
-                        let y = snap
-                            .channels
-                            .get(&VariableId(idx as u32))
-                            .and_then(|v| v.get(i))
-                            .map(|p| p[1])
-                            .unwrap_or(f64::NAN);
-                        row.push_str(&format!(",{y:.5}"));
-                    }
-                    csv_lines.push(row);
-                }
+                series.push((path.clone(), pts));
             }
         } else {
             for (idx, path) in var_paths.iter().enumerate() {
-                let (ts, ys) = buffers[idx].extract_recent(total_steps);
-                if let Some(st) = compute_waveform_stats(&ts, &ys) {
+                let (ts, ys) = buffers[idx].extract_recent(steps_run);
+                if let Some(st) = compute_waveform_stats_with_step(&ts, &ys, step_time_for_stats) {
                     stats_map.insert(path.clone(), serde_json::to_value(st)?);
                 }
-            }
-            if let Some((t0, t1)) = buffers[0].time_bounds() {
-                let down = lttb_downsample_buffer(&buffers[0], t0, t1, downsample_pts);
-                for pt in down {
-                    let mut row = format!("{:.6}", pt[0]);
-                    for buf in &buffers {
-                        let y = buf.sample_at_time(pt[0]).unwrap_or(f64::NAN);
-                        row.push_str(&format!(",{y:.5}"));
-                    }
-                    csv_lines.push(row);
-                }
+                let pts: Vec<[f64; 2]> = ts.iter().copied().zip(ys).map(|(t, y)| [t, y]).collect();
+                series.push((path.clone(), pts));
             }
         }
+        let csv = build_time_aligned_csv(&var_paths, &series, downsample_pts);
 
         Ok(json!({
             "duration_ms": duration_ms,
             "poll_rate_hz": poll_rate_hz,
             "coalesced_chunks": plan.len(),
             "triggered": triggered,
+            "trigger_incomplete": trigger_configured && !triggered,
+            "samples_captured": steps_run,
+            "step_applied": step_applied,
+            "step_variable": hardware_step.as_ref().map(|(v, _, _)| v.canonical_path.clone()),
             "stats": stats_map,
-            "csv": csv_lines.join("\n")
+            "csv": csv
         }))
     }
 
@@ -619,7 +915,7 @@ impl McpServer {
             .get("output_path")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("missing output_path"))?;
-        let validated_path = validate_safe_pftrace_path(output_path)?;
+        validate_safe_pftrace_path(output_path)?;
 
         let duration_ms = args
             .get("duration_ms")
@@ -658,7 +954,33 @@ impl McpServer {
                 }
             }
         }
-        let bytes_written = write_pftrace_file(&traces, &validated_path)?;
+        if traces.is_empty() {
+            bail!(
+                "no trace events were captured; on hardware, configure target-SDK SWDSCOPE_TRACE_* packets on RTT Up-Channel 1 (mock mode generates demo traces automatically)"
+            );
+        }
+        // Revalidate immediately before creating the file (the parent directory or final
+        // component may have changed during the capture), then create_new so an existing
+        // file or symlink is never followed/truncated.
+        let validated_path = validate_safe_pftrace_path(output_path)?;
+        let payload = swdscope_trace::encode_pftrace(&traces);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&validated_path)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "cannot create output_path '{}' (existing files are not overwritten): {e}",
+                    validated_path.display()
+                )
+            })?;
+        if let Err(e) = file.write_all(&payload) {
+            drop(file);
+            let _ = std::fs::remove_file(&validated_path);
+            return Err(e.into());
+        }
+        file.sync_all()?;
+        let bytes_written = payload.len();
 
         Ok(json!({
             "output_path": validated_path.display().to_string(),
@@ -668,27 +990,198 @@ impl McpServer {
     }
 }
 
-/// Enforces `.pftrace` extension and rejects `..` path traversal to prevent arbitrary file overwrite.
+/// Builds a time-aligned CSV table using LTTB on the primary series and interpolation for
+/// secondary channels. Output rows are capped at `max_rows`, with blanks outside a channel's
+/// observed time range instead of clamping stale endpoint values.
+fn build_time_aligned_csv(
+    names: &[String],
+    series: &[(String, Vec<[f64; 2]>)],
+    max_rows: usize,
+) -> String {
+    let mut header = String::from("time_s");
+    for name in names {
+        header.push(',');
+        header.push_str(&csv_escape(name));
+    }
+    let primary = series.first().map(|s| s.1.as_slice()).unwrap_or(&[]);
+    if primary.is_empty() {
+        return header;
+    }
+    let ts: Vec<f64> = primary.iter().map(|p| p[0]).collect();
+    let ys: Vec<f64> = primary.iter().map(|p| p[1]).collect();
+    let sampled = lttb_downsample_slices(&ts, &ys, max_rows.max(3));
+    let mut rows = Vec::with_capacity(sampled.len());
+    for [t, primary_y] in sampled {
+        let mut row = format!("{t:.6}");
+        for (idx, (_, pts)) in series.iter().enumerate() {
+            let y = if idx == 0 {
+                Some(primary_y)
+            } else {
+                interpolate_points(pts, t)
+            };
+            row.push(',');
+            if let Some(y) = y
+                && y.is_finite()
+            {
+                row.push_str(&format!("{y:.5}"));
+            }
+        }
+        rows.push(row);
+    }
+    format!("{header}\n{}", rows.join("\n"))
+}
+
+fn csv_escape(field: &str) -> String {
+    let mut s = field.to_string();
+    if ['=', '+', '-', '@', '\t', '\r']
+        .iter()
+        .any(|c| s.starts_with(*c))
+    {
+        // Mitigate spreadsheet formula injection for names coming from firmware symbols.
+        s.insert(0, '\'');
+    }
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s
+    }
+}
+
+fn interpolate_points(pts: &[[f64; 2]], t: f64) -> Option<f64> {
+    if pts.is_empty() || t < pts[0][0] || t > pts[pts.len() - 1][0] {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = pts.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if pts[mid][0] < t {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo < pts.len() && (pts[lo][0] - t).abs() <= 1e-12 {
+        return Some(pts[lo][1]);
+    }
+    if lo == 0 || lo >= pts.len() {
+        return None;
+    }
+    let (t0, y0) = (pts[lo - 1][0], pts[lo - 1][1]);
+    let (t1, y1) = (pts[lo][0], pts[lo][1]);
+    if t1 <= t0 {
+        return Some(y0);
+    }
+    let alpha = (t - t0) / (t1 - t0);
+    Some(y0 + (y1 - y0) * alpha)
+}
+
+/// Enforces a relative `.pftrace` path confined to the MCP server's working directory.
 fn validate_safe_pftrace_path(raw: &str) -> Result<PathBuf> {
-    let path = PathBuf::from(raw.trim());
+    if raw.trim() != raw {
+        anyhow::bail!("output_path must not start or end with whitespace");
+    }
+    let path = PathBuf::from(raw);
     if path.as_os_str().is_empty() {
         anyhow::bail!("output_path must not be empty");
     }
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        anyhow::bail!("output_path must not contain '..' traversal segments");
+    if path.is_absolute() {
+        anyhow::bail!("output_path must be relative to the MCP server working directory");
     }
-    let ext_ok = path
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => {
+                let text = part
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("output_path components must be valid UTF-8"))?;
+                if text.contains(':') {
+                    anyhow::bail!(
+                        "output_path must not contain ':' (drive prefixes or alternate data streams)"
+                    );
+                }
+                if text.ends_with('.') || text.ends_with(' ') {
+                    anyhow::bail!("output_path components must not end with '.' or space");
+                }
+                let stem = text.split('.').next().unwrap_or(text).to_ascii_uppercase();
+                let mut stem_chars = stem.chars();
+                let prefix: String = stem_chars.by_ref().take(3).collect();
+                let device_digit = matches!(prefix.as_str(), "COM" | "LPT")
+                    && matches!(
+                        stem_chars.next(),
+                        Some('1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' | '¹' | '²' | '³')
+                    );
+                let reserved = matches!(
+                    stem.as_str(),
+                    "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
+                ) || device_digit;
+                if reserved {
+                    anyhow::bail!(
+                        "output_path must not use a reserved Windows device name ('{text}')"
+                    );
+                }
+                clean.push(part);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                anyhow::bail!(
+                    "output_path must stay inside the MCP server working directory (no '..', roots, or prefixes)"
+                );
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        anyhow::bail!("output_path must name a file");
+    }
+    let ext_ok = clean
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("pftrace"));
     if !ext_ok {
         anyhow::bail!("output_path must end with '.pftrace'");
     }
-    Ok(path)
+    let cwd = std::env::current_dir()?.canonicalize()?;
+    let parent = clean
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_abs = cwd
+        .join(parent)
+        .canonicalize()
+        .map_err(|e| anyhow::anyhow!("output directory does not exist or is inaccessible: {e}"))?;
+    if !parent_abs.starts_with(&cwd) {
+        anyhow::bail!("output directory escapes the MCP server working directory");
+    }
+    let file_name = clean
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("output_path must name a file"))?;
+    let final_path = parent_abs.join(file_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&final_path) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("refusing to write output_path through a symlink");
+        }
+        if meta.is_dir() {
+            anyhow::bail!("output_path refers to a directory");
+        }
+    }
+    Ok(final_path)
 }
 
 /// Runs the MCP server reading JSON-RPC 2.0 requests from `stdin` and writing responses to `stdout`.
 /// Automatically supports both NDJSON (line-delimited) and `Content-Length` framed MCP transports.
+fn read_bounded_line<R: BufRead>(reader: &mut R, line: &mut String, max: usize) -> Result<usize> {
+    line.clear();
+    let n = {
+        // Bound allocation *before* reading instead of checking afterwards.
+        let mut limited = (&mut *reader).take((max.saturating_add(2)) as u64);
+        limited.read_line(line)?
+    };
+    if n > max {
+        bail!("MCP input line exceeded maximum allowed size ({max} bytes)");
+    }
+    Ok(n)
+}
+
 pub fn run_stdio_mcp_server(cfg: McpServerConfig) -> Result<()> {
     let mut server = McpServer::new(cfg)?;
     let stdin = std::io::stdin();
@@ -698,13 +1191,9 @@ pub fn run_stdio_mcp_server(cfg: McpServerConfig) -> Result<()> {
 
     let mut line = String::new();
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
+        let n = read_bounded_line(&mut reader, &mut line, MAX_MCP_CONTENT_LENGTH)?;
         if n == 0 {
             break;
-        }
-        if line.len() > MAX_MCP_CONTENT_LENGTH {
-            anyhow::bail!("MCP JSON-RPC line exceeded maximum allowed size");
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -712,9 +1201,14 @@ pub fn run_stdio_mcp_server(cfg: McpServerConfig) -> Result<()> {
         }
 
         // Check if LSP/Content-Length framed or NDJSON line-delimited
-        let (body, use_content_length) = if let Some(rest) = trimmed.strip_prefix("Content-Length:")
-        {
-            let len: usize = rest
+        let content_length_prefix = {
+            let lower = trimmed.to_ascii_lowercase();
+            lower
+                .strip_prefix("content-length:")
+                .map(|_| trimmed.len() - lower.len() + "content-length:".len())
+        };
+        let (body, use_content_length) = if let Some(prefix_len) = content_length_prefix {
+            let len: usize = trimmed[prefix_len..]
                 .trim()
                 .parse()
                 .map_err(|_| anyhow::anyhow!("Invalid Content-Length header"))?;
@@ -724,9 +1218,15 @@ pub fn run_stdio_mcp_server(cfg: McpServerConfig) -> Result<()> {
                 );
             }
             // Consume remaining headers until empty line
+            const MAX_MCP_HEADER_BYTES: usize = 8 * 1024;
+            let mut header_bytes = 0usize;
             loop {
-                line.clear();
-                if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
+                let hn = read_bounded_line(&mut reader, &mut line, MAX_MCP_HEADER_BYTES)?;
+                if hn == 0 {
+                    break;
+                }
+                header_bytes += hn;
+                if header_bytes > MAX_MCP_HEADER_BYTES || line.trim().is_empty() {
                     break;
                 }
             }
@@ -870,6 +1370,219 @@ mod tests {
         assert!(
             res.is_err(),
             "explicit --chip must fail fast instead of silently falling back to Mock"
+        );
+    }
+
+    #[test]
+    fn mcp_jsonrpc_validation_negotiation_and_unknown_tools() {
+        let mut server = McpServer::new(McpServerConfig::default()).unwrap();
+        let parse = server.handle_message("{not json").unwrap();
+        assert_eq!(parse["error"]["code"], -32700);
+        assert!(
+            server
+                .handle_message(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                .is_none(),
+            "notifications must not receive a reply"
+        );
+        let unknown_method = server
+            .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"does/not/exist"}"#)
+            .unwrap();
+        assert_eq!(unknown_method["error"]["code"], -32601);
+        let unknown_tool = server
+            .handle_message(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"erase_flash","arguments":{}}}"#,
+            )
+            .unwrap();
+        assert_eq!(unknown_tool["error"]["code"], -32602);
+        let missing_name = server
+            .handle_message(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{}}"#)
+            .unwrap();
+        assert_eq!(missing_name["error"]["code"], -32602);
+        let negotiated = server
+            .handle_message(
+                r#"{"jsonrpc":"2.0","id":4,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            )
+            .unwrap();
+        assert_eq!(negotiated["result"]["protocolVersion"], "2025-06-18");
+        let fallback = server
+            .handle_message(
+                r#"{"jsonrpc":"2.0","id":5,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#,
+            )
+            .unwrap();
+        assert_eq!(fallback["result"]["protocolVersion"], "2025-06-18");
+    }
+
+    #[test]
+    fn mcp_capture_rejects_bad_variables_and_trigger_source_and_caps_csv_rows() {
+        let mut server = McpServer::new(McpServerConfig::default()).unwrap();
+        let bad_args = [
+            r#"{"variables":[123]}"#,
+            r#"{"variables":["g_motor_ctrl.foc[0].i_q","g_motor_ctrl.foc[0].i_q"]}"#,
+            r#"{"variables":["g_motor_ctrl.foc[0].i_q"],"trigger":{"source_path":"g_motor_ctrl.foc[0].i_d"}}"#,
+            r#"{"variables":["g_motor_ctrl.foc[0].i_q"],"step_target_iq":1e300}"#,
+            r#"{"variables":["g_motor_ctrl.foc[0].i_q"],"poll_rate_hz":999999}"#,
+        ];
+        for args in bad_args {
+            let req = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "capture_waveform_stats", "arguments": serde_json::from_str::<Value>(args).unwrap()}
+            });
+            let reply = server.handle_message(&req.to_string()).unwrap();
+            assert_eq!(
+                reply["result"]["isError"], true,
+                "expected argument rejection for {args}, got {reply}"
+            );
+        }
+
+        let req = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"capture_waveform_stats","arguments":{"variables":["g_motor_ctrl.foc[0].i_q","g_motor_ctrl.foc[0].i_d"],"duration_ms":120,"poll_rate_hz":2000,"downsample_points":16}}}"#;
+        let reply = server.handle_message(req).unwrap();
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        let content = &reply["result"]["structuredContent"];
+        let csv = content["csv"].as_str().unwrap();
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(
+            lines[0],
+            "time_s,g_motor_ctrl.foc[0].i_q,g_motor_ctrl.foc[0].i_d"
+        );
+        assert!(
+            lines.len() <= 17,
+            "CSV data rows must be <= downsample_points, got {}",
+            lines.len() - 1
+        );
+        for line in &lines[1..] {
+            assert_eq!(line.split(',').count(), 3);
+        }
+        // No step was requested: step-only metrics must be null, not invented from noise.
+        assert!(content["stats"]["g_motor_ctrl.foc[0].i_q"]["rise_time_s"].is_null());
+        assert!(content["stats"]["g_motor_ctrl.foc[0].i_q"]["overshoot_pct"].is_null());
+    }
+
+    #[test]
+    fn mcp_write_validation_and_readback() {
+        let mut server = McpServer::new(McpServerConfig::default()).unwrap();
+        let overflow = server
+            .handle_message(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write_variable","arguments":{"canonical_path":"g_motor_ctrl.iq_pid.kp","value":1e300}}}"#,
+            )
+            .unwrap();
+        assert_eq!(overflow["result"]["isError"], true);
+        let ro = server
+            .handle_message(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"write_variable","arguments":{"canonical_path":"g_max_current_limit","value":1.0}}}"#,
+            )
+            .unwrap();
+        assert_eq!(ro["result"]["isError"], true);
+        let ok = server
+            .handle_message(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"write_variable","arguments":{"canonical_path":"g_motor_ctrl.iq_pid.kp","value":2.5}}}"#,
+            )
+            .unwrap();
+        assert_ne!(ok["result"]["isError"], true, "{ok}");
+        let payload = &ok["result"]["structuredContent"];
+        assert_eq!(payload["written"], 2.5);
+        assert_eq!(payload["readback"], 2.5);
+        assert_eq!(payload["verified"], true);
+    }
+
+    #[test]
+    fn mcp_export_rejects_unsafe_paths_and_writes_relative_pftrace() {
+        let mut server = McpServer::new(McpServerConfig::default()).unwrap();
+        for bad in [
+            "/tmp/swdscope_evil.pftrace",
+            "../evil.pftrace",
+            "target/../evil.pftrace",
+            "relative.txt",
+            "NUL.pftrace",
+            "CONIN$.pftrace",
+            "COM¹.pftrace",
+            "nested/CON.pftrace",
+            "stream:evil.pftrace",
+            "trailing.pftrace ",
+        ] {
+            let req = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "export_perfetto_trace", "arguments": {"output_path": bad, "duration_ms": 10}}
+            });
+            let reply = server.handle_message(&req.to_string()).unwrap();
+            assert_eq!(
+                reply["result"]["isError"], true,
+                "path {bad} must be rejected"
+            );
+        }
+        let dir_name = format!(
+            "mcp_export_test_tmp_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        std::fs::create_dir(&dir_name).unwrap();
+        let name = format!("{dir_name}/trace.pftrace");
+        let req = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "export_perfetto_trace", "arguments": {"output_path": name, "duration_ms": 20}}
+        });
+        let reply = server.handle_message(&req.to_string()).unwrap();
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        let payload = &reply["result"]["structuredContent"];
+        assert!(payload["event_count"].as_u64().unwrap() > 0);
+        let out_path = PathBuf::from(payload["output_path"].as_str().unwrap());
+        let bytes = std::fs::read(&out_path).expect("relative pftrace should exist");
+        assert_eq!(
+            bytes.len() as u64,
+            payload["bytes_written"].as_u64().unwrap()
+        );
+        // Never overwrite an existing output file (including symlinks/reparse points).
+        let existing_name = format!("{dir_name}/existing.pftrace");
+        let existing_path = PathBuf::from(&existing_name);
+        std::fs::write(&existing_path, b"sentinel").unwrap();
+        let mut fresh_server = McpServer::new(McpServerConfig::default()).unwrap();
+        let existing_req = json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "export_perfetto_trace", "arguments": {"output_path": existing_name, "duration_ms": 20}}
+        });
+        let second = fresh_server
+            .handle_message(&existing_req.to_string())
+            .unwrap();
+        assert_eq!(second["result"]["isError"], true, "{second}");
+        assert!(
+            second["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("existing files are not overwritten"),
+            "{second}"
+        );
+        assert_eq!(std::fs::read(&existing_path).unwrap(), b"sentinel");
+        let _ = std::fs::remove_file(existing_path);
+        let _ = std::fs::remove_file(out_path);
+        let _ = std::fs::remove_dir(dir_name);
+    }
+
+    #[test]
+    fn mcp_triggered_step_metrics_are_anchored_at_step_write_not_trigger() {
+        let mut server = McpServer::new(McpServerConfig::default()).unwrap();
+        let reply = server
+            .handle_message(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"capture_waveform_stats","arguments":{"variables":["g_motor_ctrl.foc[0].i_q"],"duration_ms":600,"step_target_iq":5.0,"trigger":{"condition":"rising","level":2.5}}}}"#,
+            )
+            .unwrap();
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        let content = &reply["result"]["structuredContent"];
+        assert_eq!(content["triggered"], true);
+        assert_eq!(content["step_applied"], true);
+        let stats = &content["stats"]["g_motor_ctrl.foc[0].i_q"];
+        let initial = stats["initial_value"].as_f64().unwrap();
+        assert!(
+            initial < 0.5,
+            "initial value must come from pre-step baseline, got {initial}; stats={stats}"
+        );
+        let rise = stats["rise_time_s"].as_f64().unwrap();
+        assert!(rise > 0.0 && rise < 0.2, "unexpected rise {rise}");
+        let overshoot = stats["overshoot_pct"].as_f64().unwrap();
+        assert!(
+            (0.0..100.0).contains(&overshoot),
+            "unexpected overshoot {overshoot}"
         );
     }
 }
