@@ -2,10 +2,31 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use swdscope_core::{Endianness, ScalarSpec, ScalarValue};
-use swdscope_elf::{ElfHotReloader, ElfReloadEvent, parse_elf_file, validate_elf_bytes};
+use swdscope_elf::{
+    ElfHotReloader, ElfReloadEvent, parse_elf_bytes, parse_elf_file, validate_elf_bytes,
+};
 
 fn example_elf_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/mock_foc_motor/foc_motor.elf")
+}
+
+#[test]
+fn rejects_relocatable_object_header_without_external_toolchain() {
+    let mut elf = vec![0u8; 52];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 1; // ELFCLASS32
+    elf[5] = 1; // little endian
+    elf[6] = 1; // version
+    elf[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+    elf[18..20].copy_from_slice(&40u16.to_le_bytes()); // EM_ARM
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[40..42].copy_from_slice(&52u16.to_le_bytes());
+    elf[46..48].copy_from_slice(&40u16.to_le_bytes());
+    let err = parse_elf_bytes(&elf).expect_err("relocatable ELF header must be rejected");
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("relocatable"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]
@@ -194,7 +215,41 @@ fn parses_dwarf5_bitfields_and_arrays_cleanly() {
         return;
     }
 
-    let table = parse_elf_file(&obj).expect("failed to parse DWARF-5 ELF");
+    // Relocatable object files have unresolved section-relative addresses and must be
+    // rejected rather than presented as live target addresses.
+    let reloc_err = parse_elf_file(&obj)
+        .expect_err("relocatable .o must be rejected; link it into a firmware ELF first");
+    assert!(
+        reloc_err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("relocatable"),
+        "unexpected relocatable error: {reloc_err}"
+    );
+
+    // Link the DWARF-5 object into a fixed-address executable when the toolchain has a
+    // usable linker; skip only the DWARF-5 symbol assertions if linking is unavailable.
+    let exe = dir.path().join("dwarf5.elf");
+    let link = std::process::Command::new("clang")
+        .args([
+            "--target=arm-none-eabi",
+            "-mcpu=cortex-m4",
+            "-mthumb",
+            "-nostdlib",
+            "-fuse-ld=lld",
+            "-Wl,-e,0",
+            "-Wl,-Ttext=0x08000000",
+        ])
+        .arg(&obj)
+        .arg("-o")
+        .arg(&exe)
+        .output();
+    let Ok(link) = link else { return };
+    if !link.status.success() {
+        return;
+    }
+
+    let table = parse_elf_file(&exe).expect("failed to parse linked DWARF-5 ELF");
     let trim = table
         .resolve_path("g_motor_ctrl.flags.trim_offset")
         .expect("missing DWARF-5 signed bitfield trim_offset");

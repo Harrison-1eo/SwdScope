@@ -7,7 +7,9 @@ use gimli::{
     AttributeValue, DebuggingInformationEntry, Dwarf, EndianSlice, Operation, RunTimeEndian,
     SectionId, Unit, UnitOffset,
 };
-use object::{Object, ObjectSection, ObjectSymbol, SectionFlags, SectionKind, SymbolKind};
+use object::{
+    Object, ObjectKind, ObjectSection, ObjectSymbol, SectionFlags, SectionKind, SymbolKind,
+};
 use swdscope_core::{
     Endianness, LazyArrayDesc, MemoryRegion, MemoryRegionKind, Result, ScalarSpec, SwdScopeError,
     SymbolNode, SymbolNodeKind, SymbolTable, WatchVariable,
@@ -111,6 +113,11 @@ pub fn parse_elf_file(path: &Path) -> Result<SymbolTable> {
 pub fn parse_elf_bytes(bytes: &[u8]) -> Result<SymbolTable> {
     validate_elf_bytes(bytes)?;
     let file = object::File::parse(bytes).map_err(|e| SwdScopeError::ElfParse(e.to_string()))?;
+    if file.kind() == ObjectKind::Relocatable {
+        return Err(SwdScopeError::ElfParse(
+            "relocatable ELF objects (.o) are not supported; link the firmware first".into(),
+        ));
+    }
 
     let (rt_endian, endian) = if file.is_little_endian() {
         (RunTimeEndian::Little, Endianness::Little)
@@ -175,15 +182,20 @@ pub fn parse_elf_bytes(bytes: &[u8]) -> Result<SymbolTable> {
         }
     }
 
-    // Load DWARF sections zero-copy.
+    // Load DWARF sections zero-copy. Decompression errors must never silently degrade to
+    // the untyped .symtab fallback: that path can mis-type floats as integers and would
+    // let live tuning write garbage into the target.
     let load_section = |id: SectionId| -> std::result::Result<Cow<'_, [u8]>, gimli::Error> {
         match file.section_by_name(id.name()) {
-            Some(sec) => Ok(sec.uncompressed_data().unwrap_or(Cow::Borrowed(&[]))),
+            Some(sec) => sec.uncompressed_data().map_err(|_| gimli::Error::Io),
             None => Ok(Cow::Borrowed(&[])),
         }
     };
-    let owned_sections = gimli::DwarfSections::load(load_section)
-        .map_err(|e| SwdScopeError::ElfParse(format!("DWARF load error: {e}")))?;
+    let owned_sections = gimli::DwarfSections::load(load_section).map_err(|e| {
+        SwdScopeError::ElfParse(format!(
+            "DWARF load/decompression error: {e} (try rebuilding without -gz)"
+        ))
+    })?;
     let dwarf = owned_sections.borrow(|s| EndianSlice::new(s.as_ref(), rt_endian));
 
     let mut roots: Vec<SymbolNode> = Vec::new();
@@ -193,10 +205,16 @@ pub fn parse_elf_bytes(bytes: &[u8]) -> Result<SymbolTable> {
     // First pass: parse all compile units.
     let mut units_raw: Vec<(String, SymbolNode)> = Vec::new();
     let mut units = dwarf.units();
-    while let Ok(Some(header)) = units.next() {
-        let Ok(unit) = dwarf.unit(header) else {
-            continue;
+    loop {
+        let header = units
+            .next()
+            .map_err(|e| SwdScopeError::ElfParse(format!("corrupt DWARF unit header: {e}")))?;
+        let Some(header) = header else {
+            break;
         };
+        let unit = dwarf
+            .unit(header)
+            .map_err(|e| SwdScopeError::ElfParse(format!("corrupt DWARF unit: {e}")))?;
         let cu_label = extract_cu_label(&dwarf, &unit);
         let mut ctx = ParseCtx {
             dwarf: &dwarf,
@@ -223,7 +241,9 @@ pub fn parse_elf_bytes(bytes: &[u8]) -> Result<SymbolTable> {
         roots.push(node);
     }
 
-    // If ELF had no DWARF info at all, fall back to raw `.symtab` data symbols (u32/u16/u8 heuristic).
+    // If ELF had no usable DWARF, expose `.symtab` data symbols as read-only raw values.
+    // Sizes alone cannot distinguish float/int/pointers, so these symbols MUST NOT be
+    // live-tuned through a type-based write path.
     if roots.is_empty() && !elf_sym_addrs.is_empty() {
         for (name, (addr, size)) in &elf_sym_addrs {
             if name.starts_with('$') || name.starts_with("__") {
@@ -236,13 +256,12 @@ pub fn parse_elf_bytes(bytes: &[u8]) -> Result<SymbolTable> {
                 8 => ScalarSpec::U64,
                 _ => continue,
             };
-            let read_only = is_addr_in_ranges(*addr, &ro_ranges);
             let var = WatchVariable {
                 canonical_path: name.clone(),
                 address: *addr,
                 endian,
                 value_type: spec,
-                read_only,
+                read_only: true,
                 enum_variants: None,
                 unit: None,
                 scale: 1.0,
@@ -251,7 +270,7 @@ pub fn parse_elf_bytes(bytes: &[u8]) -> Result<SymbolTable> {
             roots.push(SymbolNode {
                 name: name.clone(),
                 canonical_path: name.clone(),
-                type_name: spec.type_label(),
+                type_name: format!("{} (raw, untyped)", spec.type_label()),
                 address: *addr,
                 kind: SymbolNodeKind::Scalar(var),
             });
@@ -777,7 +796,13 @@ impl<'a> ParseCtx<'a> {
                 continue;
             }
 
-            let byte_off = self.decode_member_byte_offset(unit, e).unwrap_or(0);
+            let byte_off = match self.decode_member_byte_offset(unit, e) {
+                MemberOffset::Found(v) => v,
+                MemberOffset::Missing => 0,
+                // Virtual inheritance and other runtime-computed member locations must
+                // never be guessed as offset 0 (that could overwrite a vptr/another field).
+                MemberOffset::Unsupported => continue,
+            };
             let member_addr = struct_addr.saturating_add(byte_off);
             if let Some(node) = self.build_node_for_type(
                 unit,
@@ -868,7 +893,11 @@ impl<'a> ParseCtx<'a> {
             }
         } else {
             // DWARF 4: DW_AT_data_member_location + DW_AT_bit_offset (from MSB of container)
-            let member_byte_off = self.decode_member_byte_offset(unit, entry).unwrap_or(0);
+            let member_byte_off = match self.decode_member_byte_offset(unit, entry) {
+                MemberOffset::Found(v) => v,
+                MemberOffset::Missing => 0,
+                MemberOffset::Unsupported => return None,
+            };
             let bit_off_from_msb = self.attr_u64(entry, gimli::DW_AT_bit_offset).unwrap_or(0) as u8;
             let lsb_off = (container_bits as u8)
                 .saturating_sub(bit_off_from_msb)
@@ -1134,20 +1163,35 @@ impl<'a> ParseCtx<'a> {
         &self,
         unit: &Unit<Reader<'a>>,
         entry: &DebuggingInformationEntry<Reader<'a>>,
-    ) -> Option<u64> {
-        let attr = entry.attr_value(gimli::DW_AT_data_member_location).ok()??;
+    ) -> MemberOffset {
+        let Ok(Some(attr)) = entry.attr_value(gimli::DW_AT_data_member_location) else {
+            return MemberOffset::Missing;
+        };
         if let Some(u) = attr.udata_value() {
-            return Some(u);
+            return MemberOffset::Found(u);
         }
         if let Some(expr) = attr.exprloc_value() {
             let mut ops = expr.operations(unit.encoding());
+            let mut offset = 0u64;
+            let mut saw_constant = false;
             while let Ok(Some(op)) = ops.next() {
                 if let Operation::PlusConstant { value } = op {
-                    return Some(value);
+                    let Some(next) = offset.checked_add(value) else {
+                        return MemberOffset::Unsupported;
+                    };
+                    offset = next;
+                    saw_constant = true;
+                } else {
+                    // Any dereference/register/dup operation means the location is only
+                    // known at runtime (e.g. virtual base) and cannot be used for tuning.
+                    return MemberOffset::Unsupported;
                 }
             }
+            if saw_constant {
+                return MemberOffset::Found(offset);
+            }
         }
-        None
+        MemberOffset::Unsupported
     }
 
     fn resolve_unit_attr_ref(
@@ -1193,4 +1237,11 @@ impl<'a> ParseCtx<'a> {
         attr.sdata_value()
             .or_else(|| attr.udata_value().map(|u| u as i64))
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MemberOffset {
+    Found(u64),
+    Missing,
+    Unsupported,
 }
