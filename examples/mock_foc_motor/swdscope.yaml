@@ -1,7 +1,7 @@
 name: "Virtual FOC Motor & PID Demo"
 transport:
   kind: mock_foc_motor
-elf_path: "examples/mock_foc_motor/foc_motor.elf"
+elf_path: "foc_motor.elf"
 elf_auto_reload: true
 poll_rate_hz: 2000
 max_coalesce_gap_bytes: 64

@@ -27,6 +27,10 @@ use crate::panels::{WorkbenchPane, create_default_tile_tree};
 use crate::pipeline::{PipelineCmd, PipelineWorkerHandle};
 use crate::theme::{apply_industrial_dark_theme, color32_from_rgb, trace_color};
 
+const MAX_WATCHED_VARS: usize = 128;
+type CsvExportResult = Result<(String, usize), String>;
+type SharedExportStatus = Arc<parking_lot::Mutex<Option<CsvExportResult>>>;
+
 /// A single active watched channel tracked in the UI & I/O workers.
 #[derive(Debug, Clone)]
 struct WatchedEntry {
@@ -113,6 +117,8 @@ pub struct SwdScopeApp {
     scope_mode: ScopeViewMode,
     timebase_s: f64,
     scope_frozen_manual: bool,
+    plot_auto_follow: bool,
+    plot_view_range: Option<(f64, f64)>,
     xy_x_var: Option<VariableId>,
     xy_y_var: Option<VariableId>,
     cursors_enabled: bool,
@@ -134,6 +140,12 @@ pub struct SwdScopeApp {
     teleplot_test_input: String,
     loaded_protocol: Option<ProtocolConfig>,
     protocol_status: String,
+    protocol_path: Option<PathBuf>,
+    project_name: String,
+    transport_is_serial: bool,
+    last_serial_dropped: u64,
+    manual_inject_latest_s: f64,
+    export_status: SharedExportStatus,
 
     // General UI telemetry & FPS
     status_toast: Option<(String, Instant)>,
@@ -184,6 +196,8 @@ impl SwdScopeApp {
             scope_mode: ScopeViewMode::TimeDomain,
             timebase_s: 2.0,
             scope_frozen_manual: false,
+            plot_auto_follow: true,
+            plot_view_range: None,
             xy_x_var: None,
             xy_y_var: None,
             cursors_enabled: false,
@@ -201,6 +215,12 @@ impl SwdScopeApp {
             teleplot_test_input: ">custom_sig:3.14".into(),
             loaded_protocol: None,
             protocol_status: "No protocol.yaml loaded".into(),
+            protocol_path: None,
+            project_name: "SwdScope Workbench".into(),
+            transport_is_serial: false,
+            last_serial_dropped: 0,
+            manual_inject_latest_s: 0.0,
+            export_status: Arc::new(parking_lot::Mutex::new(None)),
             status_toast: None,
             last_frame_instant: Instant::now(),
             smoothed_fps: 60.0,
@@ -254,11 +274,59 @@ impl SwdScopeApp {
         }
     }
 
+    /// Applies a loaded binary protocol. If UART is already open, reopens the port at the
+    /// protocol's configured baud rate before switching the pipeline decoder, so the
+    /// displayed baud rate always matches the active SerialReaderWorker.
+    fn apply_loaded_protocol(
+        &mut self,
+        proto: ProtocolConfig,
+        path: Option<PathBuf>,
+        status: String,
+    ) {
+        // Loading/replacing a protocol clears dynamic decoder channels; never leave FFT
+        // pointing at a removed dynamic VariableId.
+        if self
+            .fft_source_var
+            .is_some_and(|id| !self.watched.iter().any(|w| w.id == id))
+        {
+            self.fft_source_var = self.watched.first().map(|w| w.id);
+        }
+        let uart_was_open = self.serial_worker.is_some();
+        self.protocol_status = status;
+        self.protocol_path = path.map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+        self.loaded_protocol = Some(proto.clone());
+        self.serial_baudrate = proto.transport.baudrate;
+        if uart_was_open {
+            let port = self.selected_serial_port.clone();
+            let baud = self.serial_baudrate;
+            self.disconnect();
+            if !self.open_uart_port(&port, baud) {
+                self.set_toast(format!(
+                    "Protocol loaded, but reopening UART {port} at {baud} baud failed; select the port and Open UART."
+                ));
+            }
+        } else {
+            self.ensure_standalone_pipeline();
+            if let Some(pipe) = &self.pipeline_worker {
+                pipe.send_cmd(PipelineCmd::SetBinaryProtocol(Some(proto)));
+            }
+            self.push_trigger_to_pipeline();
+        }
+    }
+
     /// One-click Zero-Hardware 5-Second Experience: Virtual FOC Motor & PID Simulator!
     fn start_demo_foc_motor(&mut self) {
         self.disconnect();
         self.show_welcome_banner = false;
         self.probe_selection = ProbeSelection::MockFocMotor;
+        self.transport_is_serial = false;
+        self.poll_rate_hz = 2000;
+        self.loaded_protocol = None;
+        self.protocol_path = None;
+        self.protocol_status = "No protocol.yaml loaded".into();
+        self.trigger_cfg = TriggerConfig::default();
+        self.trigger_cfg.enabled = false;
+        self.reset_view_bindings();
         self.symbol_table = Arc::new(MockFocMotorTarget::build_symbol_table());
         self.project_memory_regions.clear();
         self.elf_path = None;
@@ -310,13 +378,35 @@ impl SwdScopeApp {
         self.trigger_cfg.level = 3.5;
 
         self.connect_selected_transport();
+        self.push_trigger_to_pipeline();
         self.set_toast(
             "Demo started: Virtual FOC Motor running @ 2 kHz! Drag PID sliders to tune step response.",
         );
     }
 
-    fn connect_selected_transport(&mut self) {
+    fn reset_view_bindings(&mut self) {
+        self.fft_source_var = None;
+        self.xy_x_var = None;
+        self.xy_y_var = None;
+        self.scope_frozen_manual = false;
+        self.plot_auto_follow = true;
+        self.plot_view_range = None;
+        self.cursor_a_offset_s = -0.6;
+        self.cursor_b_offset_s = -0.2;
+        self.cursor_a_trig_s = 0.0;
+        self.cursor_b_trig_s = 0.05;
+    }
+
+    fn connect_selected_transport(&mut self) -> bool {
         self.disconnect();
+        if matches!(self.probe_selection, ProbeSelection::HardwareProbe(_))
+            && (self.elf_path.is_none() || self.symbol_table.roots.is_empty())
+        {
+            self.set_toast(
+                "硬件模式需要先加载与目标固件匹配的 .elf 文件；已禁止用空/旧符号表连接真实 MCU。",
+            );
+            return false;
+        }
         let transport_res: swdscope_core::Result<Box<dyn TargetTransport>> =
             match &self.probe_selection {
                 ProbeSelection::MockFocMotor => {
@@ -375,9 +465,12 @@ impl SwdScopeApp {
                                 }
                                 self.io_worker = Some(io_handle);
                                 self.pipeline_worker = Some(pipe_handle);
+                                self.transport_is_serial = false;
                                 self.scope_frozen_manual = false;
+                                self.push_trigger_to_pipeline();
                                 self.show_welcome_banner = false;
                                 self.set_toast("Connected to target.");
+                                return true;
                             }
                             Err(e) => self.set_toast(format!("Pipeline spawn error: {e}")),
                         }
@@ -389,41 +482,119 @@ impl SwdScopeApp {
                 self.set_toast(format!("Connect failed: {e}"));
             }
         }
+        false
     }
 
     fn disconnect(&mut self) {
+        // Explicit disconnect always closes UART and the I/O/pipeline pair. The old
+        // "keep pipeline if UART exists" behavior leaked old ports/decoders across
+        // hardware/project switches and made UART reopen fail.
+        self.serial_worker = None;
         if let Some(io) = self.io_worker.take() {
             io.send_cmd(ControlCmd::Shutdown);
         }
-        // Keep pipeline alive if standalone UART is still open!
-        if self.serial_worker.is_none() {
-            self.pipeline_worker = None;
+        self.pipeline_worker = None;
+        self.transport_is_serial = false;
+    }
+
+    /// Selecting a different probe is a project/symbol-table boundary. Clear all old
+    /// variables, bindings and project regions so a real MCU can never inherit the
+    /// Demo/mock symbol layout (or a previous firmware layout) silently.
+    fn on_probe_selection_changed(&mut self) {
+        self.disconnect();
+        self.elf_reloader = None;
+        self.elf_path = None;
+        self.project_memory_regions.clear();
+        self.watched.clear();
+        self.next_var_id = 1;
+        self.array_pages.clear();
+        self.array_jump_inputs.clear();
+        self.fft_source_var = None;
+        self.xy_x_var = None;
+        self.xy_y_var = None;
+        self.trigger_cfg.source_path = None;
+        self.trigger_cfg.enabled = false;
+        self.trigger_cfg = TriggerConfig::default();
+        self.reset_view_bindings();
+        match &self.probe_selection {
+            ProbeSelection::MockFocMotor => {
+                self.symbol_table = Arc::new(MockFocMotorTarget::build_symbol_table());
+                self.elf_status_banner =
+                    "Built-in Virtual FOC Motor Symbols (not watching yet)".into();
+                self.set_toast(
+                    "已切换到 Mock 探针。点击 Try Demo 可载入示例通道，或在 Symbols 中自行勾选。",
+                );
+            }
+            ProbeSelection::HardwareProbe(_) => {
+                self.symbol_table = Arc::new(SymbolTable::default());
+                self.elf_status_banner =
+                    "Hardware probe selected — load the matching firmware .elf before Connect"
+                        .into();
+                self.set_toast(
+                    "已清空 Mock/旧符号表。请加载与真实固件匹配的 .elf 后再点击 Connect。",
+                );
+            }
         }
     }
 
-    fn open_uart_port(&mut self, port: &str, baudrate: u32) {
-        self.ensure_standalone_pipeline();
+    fn open_uart_port(&mut self, port: &str, baudrate: u32) -> bool {
+        if self.io_worker.is_some() {
+            self.disconnect();
+        }
         match SerialReaderWorker::open(port, baudrate) {
             Ok(worker) => {
                 self.serial_worker = Some(worker);
                 self.selected_serial_port = port.to_string();
                 self.serial_baudrate = baudrate;
+                self.transport_is_serial = true;
+                self.last_serial_dropped = 0;
+                self.ensure_standalone_pipeline();
+                if self.pipeline_worker.is_none() {
+                    self.serial_worker = None;
+                    self.transport_is_serial = false;
+                    self.set_toast(
+                        "UART opened but the processing pipeline failed to start; port closed.",
+                    );
+                    return false;
+                }
+                if let Some(pipe) = &self.pipeline_worker {
+                    pipe.send_cmd(PipelineCmd::SetBinaryProtocol(self.loaded_protocol.clone()));
+                }
+                self.push_trigger_to_pipeline();
                 self.set_toast(format!("Opened UART {port} @ {baudrate} baud"));
+                true
             }
-            Err(e) => self.set_toast(format!("UART open error: {e}")),
+            Err(e) => {
+                self.set_toast(format!("UART open error: {e}"));
+                false
+            }
         }
     }
 
-    fn load_elf_path(&mut self, path: PathBuf) {
-        // Always stop any previous ELF watcher first so stale project rebuilds cannot clobber state.
-        self.elf_reloader = None;
+    fn load_elf_path(&mut self, path: PathBuf) -> bool {
         let start = Instant::now();
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
         match parse_elf_file(&path) {
             Ok(table) => {
+                // Only replace the previous watcher after the new ELF parsed successfully;
+                // a failed load must leave the old working watcher/symbols intact.
+                let mut watcher_error = None;
+                let new_reloader = if self.elf_auto_reload {
+                    match ElfHotReloader::watch(path.clone(), Duration::from_millis(250)) {
+                        Ok(r) => Some(r),
+                        Err(e) => {
+                            watcher_error = Some(e.to_string());
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
                 let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
                 let count = table.flat_scalars.len();
                 self.symbol_table = Arc::new(table);
                 self.elf_path = Some(path.clone());
+                self.elf_reloader = new_reloader;
                 self.remap_watched_after_elf_update();
                 self.elf_status_banner = format!(
                     "{} ({count} symbols, {elapsed_ms:.1}ms)",
@@ -431,34 +602,65 @@ impl SwdScopeApp {
                         .map(|f| f.to_string_lossy().into_owned())
                         .unwrap_or_else(|| path.display().to_string())
                 );
-                if self.elf_auto_reload {
-                    self.elf_reloader =
-                        ElfHotReloader::watch(path, Duration::from_millis(250)).ok();
-                }
-                self.set_toast(format!("Loaded ELF ({count} symbols in {elapsed_ms:.1}ms)"));
+                let msg = match watcher_error {
+                    Some(e) => format!(
+                        "Loaded ELF ({count} symbols in {elapsed_ms:.1}ms), but hot-reload watcher failed: {e}"
+                    ),
+                    None => format!("Loaded ELF ({count} symbols in {elapsed_ms:.1}ms)"),
+                };
+                self.set_toast(msg);
+                true
             }
             Err(e) => {
                 self.set_toast(format!("ELF parse error: {e}"));
+                false
             }
         }
     }
 
     fn poll_serial_worker(&mut self) {
-        let Some(serial) = &self.serial_worker else {
-            return;
-        };
-        let Some(pipe) = &self.pipeline_worker else {
-            return;
-        };
-        while let Ok(bytes) = serial.receiver().try_recv() {
-            if self.loaded_protocol.is_some() {
-                pipe.send_cmd(PipelineCmd::InjectBinaryBytes(bytes));
-            } else {
-                pipe.send_cmd(PipelineCmd::InjectTextBytes {
-                    source: format!("UART {}", self.selected_serial_port),
-                    bytes,
-                });
+        let mut chunks = Vec::new();
+        let mut disconnected = false;
+        let mut dropped = 0u64;
+        if let Some(serial) = &self.serial_worker {
+            loop {
+                match serial.receiver().try_recv() {
+                    Ok(bytes) => chunks.push(bytes),
+                    Err(crossbeam_channel::TryRecvError::Empty) => break,
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
             }
+            dropped = serial.dropped_bytes();
+        }
+        if dropped > self.last_serial_dropped {
+            let delta = dropped - self.last_serial_dropped;
+            self.last_serial_dropped = dropped;
+            self.set_toast(format!(
+                "UART 输入拥塞：已丢弃 {delta} 字节（检查波特率或降低输出速率）"
+            ));
+        }
+        if let Some(pipe) = &self.pipeline_worker {
+            for bytes in chunks {
+                if self.loaded_protocol.is_some() {
+                    pipe.send_cmd(PipelineCmd::InjectBinaryBytes(bytes));
+                } else {
+                    pipe.send_cmd(PipelineCmd::InjectTextBytes {
+                        source: format!("UART {}", self.selected_serial_port),
+                        bytes,
+                    });
+                }
+            }
+        }
+        if disconnected {
+            self.serial_worker = None;
+            if self.io_worker.is_none() {
+                self.pipeline_worker = None;
+                self.transport_is_serial = false;
+            }
+            self.set_toast("UART 已断开或读取失败；请点击 Open UART 重新连接。");
         }
     }
 
@@ -506,6 +708,7 @@ impl SwdScopeApp {
             ));
         }
         self.push_watched_to_io();
+        self.push_trigger_to_pipeline();
         report.summary_line()
     }
 
@@ -525,6 +728,12 @@ impl SwdScopeApp {
             existing.var = var;
             existing.stale = false;
             self.push_watched_to_io();
+            return;
+        }
+        if self.watched.len() >= MAX_WATCHED_VARS {
+            self.set_toast(format!(
+                "已达到同时监视上限（{MAX_WATCHED_VARS} 个变量）；请先移除不需要的通道。"
+            ));
             return;
         }
         let idx = self.watched.len();
@@ -555,8 +764,7 @@ impl SwdScopeApp {
             .iter()
             .position(|w| w.var.canonical_path == var.canonical_path)
         {
-            self.watched.remove(pos);
-            self.push_watched_to_io();
+            self.remove_watched_at(pos);
         } else {
             self.add_watched_var(var, None, true, None, None);
         }
@@ -568,10 +776,54 @@ impl SwdScopeApp {
             .any(|w| w.var.canonical_path == canonical_path && !w.stale)
     }
 
+    fn remove_watched_at(&mut self, idx: usize) {
+        if idx >= self.watched.len() {
+            return;
+        }
+        let removed = self.watched.remove(idx);
+        if self.fft_source_var == Some(removed.id) {
+            self.fft_source_var = self.watched.first().map(|w| w.id);
+        }
+        if self.xy_x_var == Some(removed.id) {
+            self.xy_x_var = self
+                .watched
+                .iter()
+                .find(|w| w.visible)
+                .or_else(|| self.watched.first())
+                .map(|w| w.id);
+        }
+        if self.xy_y_var == Some(removed.id) {
+            self.xy_y_var = self
+                .watched
+                .iter()
+                .filter(|w| Some(w.id) != self.xy_x_var)
+                .find(|w| w.visible)
+                .or_else(|| self.watched.iter().find(|w| Some(w.id) != self.xy_x_var))
+                .map(|w| w.id);
+        }
+        if self.xy_y_var.is_some() && self.xy_y_var == self.xy_x_var {
+            self.xy_y_var = None;
+        }
+        let trigger_changed =
+            self.trigger_cfg.source_path.as_deref() == Some(removed.var.canonical_path.as_str());
+        if trigger_changed {
+            self.trigger_cfg.source_path = None;
+            self.trigger_cfg.enabled = false;
+        }
+        if let Some(pipe) = &self.pipeline_worker {
+            pipe.send_cmd(PipelineCmd::RemoveChannel(removed.id));
+        }
+        // Only watch-list membership changed: do not rearm/cancel an unrelated trigger capture.
+        self.push_watched_to_io();
+        if trigger_changed {
+            self.push_trigger_to_pipeline();
+        }
+    }
+
     fn find_var_id_by_path(&self, path: &str) -> Option<VariableId> {
         self.watched
             .iter()
-            .find(|w| w.var.canonical_path == path)
+            .find(|w| !w.stale && w.var.canonical_path == path)
             .map(|w| w.id)
     }
 
@@ -673,48 +925,58 @@ impl SwdScopeApp {
             .add_filter("CSV", &["csv"])
             .save_file()
         {
-            // Brief read-lock snapshot of timestamps + values, then release lock before disk I/O!
-            let channels: Vec<(VariableId, String)> = {
-                let mut list: Vec<(VariableId, String)> = self
-                    .watched
-                    .iter()
-                    .filter(|w| w.visible)
-                    .map(|w| (w.id, w.var.canonical_path.clone()))
-                    .collect();
-                let st = pipe.state().read();
-                for (name, &id) in &st.dynamic_channels {
-                    list.push((id, format!("proto:{name}")));
-                }
-                list
-            };
-
-            let snapshots: Vec<(String, Vec<f64>, Vec<f64>)> = {
-                let st = pipe.state().read();
-                channels
-                    .into_iter()
-                    .filter_map(|(id, name)| {
-                        let cb = st.store.channel(id)?;
-                        let (ts, ys) = cb.extract_recent(cb.len());
-                        Some((name, ts, ys))
-                    })
-                    .collect()
-            };
-
-            if snapshots.is_empty() {
-                self.set_toast("No recorded samples to export.");
-                return;
-            }
-            let row_count = snapshots[0].1.len();
+            // Move the buffer copy itself off the UI thread. The background thread holds the
+            // read lock only while copying the selected channels, then formats/writes unlocked.
+            let watched_channels: Vec<(VariableId, String)> = self
+                .watched
+                .iter()
+                .filter(|w| w.visible && !w.stale)
+                .map(|w| (w.id, w.var.canonical_path.clone()))
+                .collect();
+            let state = pipe.state_handle();
             let path_display = path.display().to_string();
-            std::thread::Builder::new()
+            let status_slot = Arc::clone(&self.export_status);
+            let path_for_thread = path.clone();
+            let display_for_thread = path_display.clone();
+            match std::thread::Builder::new()
                 .name("swdscope-csv-export".into())
                 .spawn(move || {
-                    let _ = write_csv_snapshot(&snapshots, &path);
-                })
-                .ok();
-            self.set_toast(format!(
-                "Exporting {row_count} rows to {path_display} in background..."
-            ));
+                    let snapshots: Vec<(String, Vec<f64>, Vec<f64>)> = {
+                        let st = state.read();
+                        let mut list = watched_channels;
+                        for (name, &id) in &st.dynamic_channels {
+                            list.push((id, format!("proto:{name}")));
+                        }
+                        list.into_iter()
+                            .filter_map(|(id, name)| {
+                                let cb = st.store.channel(id)?;
+                                let (ts, ys) = cb.extract_recent(cb.len());
+                                if ts.is_empty() {
+                                    None
+                                } else {
+                                    Some((name, ts, ys))
+                                }
+                            })
+                            .collect()
+                    };
+                    let result = if snapshots.is_empty() {
+                        Err(format!(
+                            "CSV export to {display_for_thread} failed: no recorded samples to export"
+                        ))
+                    } else {
+                        write_csv_snapshot(&snapshots, &path_for_thread)
+                            .map(|rows| (display_for_thread.clone(), rows))
+                            .map_err(|e| {
+                                format!("CSV export to {display_for_thread} failed: {e}")
+                            })
+                    };
+                    *status_slot.lock() = Some(result);
+                }) {
+                Ok(_) => self.set_toast(format!(
+                    "Exporting visible channels to {path_display} in background..."
+                )),
+                Err(e) => self.set_toast(format!("Failed to start CSV export thread: {e}")),
+            }
         }
     }
 
@@ -724,21 +986,29 @@ impl SwdScopeApp {
             .add_filter("SwdScope Project", &["yaml", "yml"])
             .save_file()
         {
-            let transport = match &self.probe_selection {
-                ProbeSelection::MockFocMotor => TransportKindConfig::MockFocMotor,
-                ProbeSelection::HardwareProbe(sel) => TransportKindConfig::ProbeRs {
-                    probe_selector: Some(sel.clone()),
-                    chip: self.target_chip.clone(),
-                    speed_khz: self.swd_speed_khz,
-                    enable_rtt: self.enable_rtt,
-                },
+            let transport = if self.transport_is_serial || self.serial_worker.is_some() {
+                TransportKindConfig::Serial {
+                    port: self.selected_serial_port.clone(),
+                    baudrate: self.serial_baudrate,
+                    protocol_yaml: self.protocol_path.clone(),
+                }
+            } else {
+                match &self.probe_selection {
+                    ProbeSelection::MockFocMotor => TransportKindConfig::MockFocMotor,
+                    ProbeSelection::HardwareProbe(sel) => TransportKindConfig::ProbeRs {
+                        probe_selector: Some(sel.clone()),
+                        chip: self.target_chip.clone(),
+                        speed_khz: self.swd_speed_khz,
+                        enable_rtt: self.enable_rtt,
+                    },
+                }
             };
             let ui_layout = self
                 .tile_tree
                 .as_ref()
                 .and_then(|t| serde_json::to_string(t).ok());
             let cfg = ProjectConfig {
-                name: "SwdScope Workbench".into(),
+                name: self.project_name.clone(),
                 transport,
                 elf_path: self.elf_path.clone(),
                 elf_auto_reload: self.elf_auto_reload,
@@ -760,7 +1030,9 @@ impl SwdScopeApp {
                     })
                     .collect(),
                 trigger: self.trigger_cfg.clone(),
-                memory_regions: self.effective_memory_regions(),
+                // Persist only explicit project regions; ELF-derived regions are rebuilt
+                // on load and must not be baked into the saved YAML.
+                memory_regions: self.project_memory_regions.clone(),
                 ui_layout,
             };
             match cfg.save_to_path(&path) {
@@ -772,91 +1044,317 @@ impl SwdScopeApp {
 
     fn load_project_config(&mut self, path: &Path) {
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        match ProjectConfig::load_from_path(path) {
-            Ok(cfg) => {
-                self.elf_auto_reload = cfg.elf_auto_reload;
-                self.poll_rate_hz = cfg.poll_rate_hz;
-                self.max_coalesce_gap = cfg.max_coalesce_gap_bytes;
-                self.max_coalesce_chunk = cfg.max_coalesce_chunk_bytes;
-                self.trigger_cfg = cfg.trigger;
-                self.project_memory_regions = cfg.memory_regions;
-
-                if let Some(layout_json) = cfg.ui_layout
-                    && let Ok(tree) =
-                        serde_json::from_str::<egui_tiles::Tree<WorkbenchPane>>(&layout_json)
-                {
-                    self.tile_tree = Some(tree);
-                }
-
-                let mut serial_to_open: Option<(String, u32)> = None;
-                match cfg.transport {
-                    TransportKindConfig::MockFocMotor => {
-                        self.probe_selection = ProbeSelection::MockFocMotor;
-                        self.symbol_table = Arc::new(MockFocMotorTarget::build_symbol_table());
-                    }
-                    TransportKindConfig::ProbeRs {
-                        probe_selector,
-                        chip,
-                        speed_khz,
-                        enable_rtt,
-                    } => {
-                        self.target_chip = chip;
-                        self.swd_speed_khz = speed_khz;
-                        self.enable_rtt = enable_rtt;
-                        let sel = probe_selector
-                            .or_else(|| self.available_probes.first().map(|p| p.selector.clone()))
-                            .unwrap_or_default();
-                        self.probe_selection = ProbeSelection::HardwareProbe(sel);
-                    }
-                    TransportKindConfig::Serial {
-                        port,
-                        baudrate,
-                        protocol_yaml,
-                    } => {
-                        if let Some(p) = protocol_yaml {
-                            let resolved = resolve_relative_to_config(base_dir, &p);
-                            if let Ok(proto) = ProtocolConfig::load_from_path(&resolved) {
-                                self.protocol_status = format!(
-                                    "Loaded protocol: {}",
-                                    resolved.file_name().unwrap_or_default().to_string_lossy()
-                                );
-                                self.loaded_protocol = Some(proto);
-                            }
-                        }
-                        serial_to_open = Some((port, baudrate));
-                    }
-                }
-
-                if let Some(elf) = cfg.elf_path {
-                    let resolved = resolve_relative_to_config(base_dir, &elf);
-                    if resolved.exists() {
-                        self.load_elf_path(resolved);
-                    }
-                }
-
-                self.watched.clear();
-                for ch in cfg.channels {
-                    if let Some(mut var) = self.symbol_table.resolve_path(&ch.canonical_path) {
-                        if ch.unit.is_some() {
-                            var.unit = ch.unit;
-                        }
-                        let range = ch.tune_min.zip(ch.tune_max);
-                        self.add_watched_var(var, ch.alias, ch.visible, range, ch.tune_step);
-                        if let Some(last) = self.watched.last_mut() {
-                            last.color = ch.color;
-                        }
-                    }
-                }
-
-                if let Some((port, baud)) = serial_to_open {
-                    self.disconnect();
-                    self.open_uart_port(&port, baud);
-                } else {
-                    self.connect_selected_transport();
-                }
-                self.set_toast(format!("Loaded project '{}'", cfg.name));
+        let cfg = match ProjectConfig::load_from_path(path) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                self.set_toast(format!("Failed to load project YAML: {e}"));
+                return;
             }
-            Err(e) => self.set_toast(format!("Failed to load project YAML: {e}")),
+        };
+
+        let is_serial = matches!(&cfg.transport, TransportKindConfig::Serial { .. });
+        let is_hardware = matches!(&cfg.transport, TransportKindConfig::ProbeRs { .. });
+        let is_mock = matches!(&cfg.transport, TransportKindConfig::MockFocMotor);
+        let mut warnings: Vec<String> = Vec::new();
+
+        // 1. Parse/resolve everything first. A broken project must leave the existing
+        //    session, symbol table and watched list untouched.
+        let prepared_elf_path = match &cfg.elf_path {
+            Some(elf) => {
+                let resolved = resolve_relative_to_config(base_dir, elf);
+                if !resolved.is_file() {
+                    self.set_toast(format!(
+                        "Project references missing ELF '{}' (resolved to {})",
+                        elf.display(),
+                        resolved.display()
+                    ));
+                    return;
+                }
+                // Store an absolute path so "Save As" into another directory does not persist
+                // a path relative to this project's original directory.
+                Some(std::fs::canonicalize(&resolved).unwrap_or(resolved))
+            }
+            None => None,
+        };
+        if is_hardware && prepared_elf_path.is_none() {
+            self.set_toast(
+                "Hardware project has no elf_path; refusing to connect with an empty/mock symbol table.",
+            );
+            return;
+        }
+        let symbol_table: SymbolTable = if let Some(elf) = &prepared_elf_path {
+            match parse_elf_file(elf) {
+                Ok(table) => table,
+                Err(e) => {
+                    self.set_toast(format!("Project ELF parse failed ({}): {e}", elf.display()));
+                    return;
+                }
+            }
+        } else if is_mock {
+            MockFocMotorTarget::build_symbol_table()
+        } else {
+            SymbolTable::default()
+        };
+
+        let prepared_protocol: Option<(ProtocolConfig, PathBuf, String)> = match &cfg.transport {
+            TransportKindConfig::Serial {
+                protocol_yaml: Some(p),
+                ..
+            } => {
+                let resolved = resolve_relative_to_config(base_dir, p);
+                match ProtocolConfig::load_from_path(&resolved) {
+                    Ok(proto) => {
+                        let resolved = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+                        Some((
+                            proto,
+                            resolved.clone(),
+                            format!(
+                                "Loaded protocol: {}",
+                                resolved.file_name().unwrap_or_default().to_string_lossy()
+                            ),
+                        ))
+                    }
+                    Err(e) => {
+                        self.set_toast(format!(
+                            "Project protocol.yaml load failed ({}): {e}",
+                            resolved.display()
+                        ));
+                        return;
+                    }
+                }
+            }
+            _ => None,
+        };
+
+        let new_probe_selection = match &cfg.transport {
+            TransportKindConfig::MockFocMotor => ProbeSelection::MockFocMotor,
+            TransportKindConfig::ProbeRs { probe_selector, .. } => {
+                let selector = probe_selector
+                    .clone()
+                    .or_else(|| self.available_probes.first().map(|p| p.selector.clone()))
+                    .unwrap_or_default();
+                if selector.is_empty() {
+                    self.set_toast(
+                        "Hardware project has no probe_selector and no probe is currently detected.",
+                    );
+                    return;
+                }
+                ProbeSelection::HardwareProbe(selector)
+            }
+            TransportKindConfig::Serial { .. } => ProbeSelection::MockFocMotor,
+        };
+
+        let new_tree = match cfg.ui_layout.as_deref() {
+            Some(layout_json) => match serde_json::from_str(layout_json) {
+                Ok(tree) => Some(tree),
+                Err(e) => {
+                    warnings.push(format!("saved ui_layout ignored: {e}"));
+                    None
+                }
+            },
+            None => None,
+        };
+
+        let mut prepared_channels = Vec::with_capacity(cfg.channels.len());
+        let mut unresolved = Vec::new();
+        for ch in &cfg.channels {
+            if let Some(mut var) = symbol_table.resolve_path(&ch.canonical_path) {
+                if ch.unit.is_some() {
+                    var.unit = ch.unit.clone();
+                }
+                prepared_channels.push((
+                    var,
+                    ch.alias.clone(),
+                    ch.visible,
+                    ch.tune_min.zip(ch.tune_max),
+                    ch.tune_step,
+                    ch.color,
+                ));
+            } else {
+                unresolved.push(ch.canonical_path.clone());
+            }
+        }
+        if !unresolved.is_empty() {
+            let preview = unresolved
+                .iter()
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            warnings.push(format!(
+                "{} channel(s) not found in symbols: {preview}{}",
+                unresolved.len(),
+                if unresolved.len() > 4 { ", ..." } else { "" }
+            ));
+        }
+
+        // 2. Commit: close the old session completely and clear per-project UI bindings.
+        self.disconnect();
+        self.elf_reloader = None;
+        self.project_name = cfg.name.clone();
+        self.poll_rate_hz = cfg.poll_rate_hz;
+        self.max_coalesce_gap = cfg.max_coalesce_gap_bytes;
+        self.max_coalesce_chunk = cfg.max_coalesce_chunk_bytes;
+        self.project_memory_regions = cfg.memory_regions.clone();
+        self.elf_auto_reload = cfg.elf_auto_reload;
+        self.probe_selection = new_probe_selection;
+        self.transport_is_serial = is_serial;
+        self.last_serial_dropped = 0;
+        match &cfg.transport {
+            TransportKindConfig::ProbeRs {
+                chip,
+                speed_khz,
+                enable_rtt,
+                ..
+            } => {
+                self.target_chip = chip.clone();
+                self.swd_speed_khz = *speed_khz;
+                self.enable_rtt = *enable_rtt;
+            }
+            TransportKindConfig::Serial { port, baudrate, .. } => {
+                self.selected_serial_port = port.clone();
+                self.serial_baudrate = *baudrate;
+                if !self.available_serial.iter().any(|p| p == port) {
+                    self.available_serial.push(port.clone());
+                }
+            }
+            TransportKindConfig::MockFocMotor => {}
+        }
+
+        self.symbol_table = Arc::new(symbol_table);
+        self.elf_path = prepared_elf_path.clone();
+        self.elf_status_banner = match &prepared_elf_path {
+            Some(p) if is_mock => format!(
+                "Mock target • ELF symbols: {}",
+                p.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            Some(p) => format!(
+                "Loaded ELF: {}",
+                p.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            None => "Built-in Virtual FOC Motor Symbols".into(),
+        };
+        if let Some(elf) = &prepared_elf_path
+            && self.elf_auto_reload
+        {
+            match ElfHotReloader::watch(elf.clone(), Duration::from_millis(250)) {
+                Ok(reloader) => self.elf_reloader = Some(reloader),
+                Err(e) => warnings.push(format!("ELF hot-reload watcher unavailable: {e}")),
+            }
+        }
+
+        if let Some((proto, resolved_path, status)) = prepared_protocol {
+            self.loaded_protocol = Some(proto);
+            self.protocol_path = Some(resolved_path);
+            self.protocol_status = status;
+        } else {
+            self.loaded_protocol = None;
+            self.protocol_path = None;
+            self.protocol_status = "No protocol.yaml loaded".into();
+        }
+        if !is_serial {
+            self.protocol_path = None;
+        }
+
+        self.tile_tree = Some(new_tree.unwrap_or_else(create_default_tile_tree));
+        self.watched.clear();
+        self.next_var_id = 1;
+        self.array_pages.clear();
+        self.array_jump_inputs.clear();
+        self.reset_view_bindings();
+        self.fft_source_var = None;
+        for (idx, (var, alias, visible, range, tune_step, color)) in
+            prepared_channels.into_iter().enumerate()
+        {
+            let id = VariableId(self.next_var_id);
+            self.next_var_id += 1;
+            let (tune_min, tune_max) = range.unwrap_or_else(|| default_tune_range(var.value_type));
+            self.watched.push(WatchedEntry {
+                id,
+                var,
+                alias,
+                visible,
+                stale: false,
+                color,
+                tune_min,
+                tune_max,
+                tune_step,
+                tune_draft: 0.0,
+            });
+            if idx == 0 {
+                self.fft_source_var = Some(id);
+            }
+        }
+        let visible_ids: Vec<VariableId> = self
+            .watched
+            .iter()
+            .filter(|w| w.visible)
+            .map(|w| w.id)
+            .collect();
+        self.xy_x_var = visible_ids
+            .first()
+            .copied()
+            .or_else(|| self.watched.first().map(|w| w.id));
+        self.xy_y_var = visible_ids.get(1).copied().or_else(|| {
+            if self.xy_x_var.is_some() {
+                self.watched
+                    .iter()
+                    .find(|w| Some(w.id) != self.xy_x_var)
+                    .map(|w| w.id)
+            } else {
+                None
+            }
+        });
+        self.trigger_cfg = cfg.trigger.clone();
+        if let Some(src) = self.trigger_cfg.source_path.clone()
+            && !self.watched.iter().any(|w| w.var.canonical_path == src)
+        {
+            warnings.push(format!(
+                "trigger source '{src}' is not a watched channel; trigger disabled"
+            ));
+            self.trigger_cfg.source_path = None;
+            self.trigger_cfg.enabled = false;
+        }
+
+        // 3. Start the project's transport. Failures are reported without overwriting
+        //    the project-loaded state or claiming the transport is connected.
+        if is_serial {
+            let port = self.selected_serial_port.clone();
+            let baud = self.serial_baudrate;
+            if !self.open_uart_port(&port, baud) {
+                let detail = self
+                    .status_toast
+                    .as_ref()
+                    .map(|(m, _)| m.clone())
+                    .unwrap_or_default();
+                warnings.push(format!(
+                    "UART {port} @ {baud} could not be opened: {detail}"
+                ));
+            }
+        } else if !self.connect_selected_transport() {
+            let detail = self
+                .status_toast
+                .as_ref()
+                .map(|(m, _)| m.clone())
+                .unwrap_or_else(|| "connection failed".into());
+            warnings.push(format!(
+                "target connection failed ({detail}); project loaded but offline"
+            ));
+        }
+
+        if warnings.is_empty() {
+            self.set_toast(format!(
+                "Loaded project '{}' ({} channels)",
+                cfg.name,
+                self.watched.len()
+            ));
+        } else {
+            self.set_toast(format!(
+                "Loaded project '{}' with {} warning(s): {}",
+                cfg.name,
+                warnings.len(),
+                warnings.join(" | ")
+            ));
         }
     }
 
@@ -877,15 +1375,11 @@ impl SwdScopeApp {
                 .to_ascii_lowercase();
             if ext == "yaml" || ext == "yml" {
                 if let Ok(proto) = ProtocolConfig::load_from_path(&path) {
-                    self.protocol_status = format!(
+                    let status = format!(
                         "Loaded protocol: {}",
                         path.file_name().unwrap_or_default().to_string_lossy()
                     );
-                    self.ensure_standalone_pipeline();
-                    if let Some(pipe) = &self.pipeline_worker {
-                        pipe.send_cmd(PipelineCmd::SetBinaryProtocol(Some(proto.clone())));
-                    }
-                    self.loaded_protocol = Some(proto);
+                    self.apply_loaded_protocol(proto, Some(path.clone()), status);
                     self.set_toast("Loaded binary protocol.yaml");
                 } else {
                     self.load_project_config(&path);
@@ -927,6 +1421,7 @@ impl SwdScopeApp {
                         }
                     }),
             };
+            let previous_probe_selection = self.probe_selection.clone();
             egui::ComboBox::from_id_salt("probe_selector")
                 .selected_text(format!("Probe: {probe_label}"))
                 .show_ui(ui, |ui| {
@@ -943,6 +1438,9 @@ impl SwdScopeApp {
                         );
                     }
                 });
+            if self.probe_selection != previous_probe_selection {
+                self.on_probe_selection_changed();
+            }
 
             if ui
                 .small_button("↻")
@@ -989,7 +1487,7 @@ impl SwdScopeApp {
                 io.send_cmd(ControlCmd::SetPollRateHz(self.poll_rate_hz));
             }
 
-            let is_connected = self.io_worker.is_some();
+            let is_connected = self.io_worker.is_some() || self.serial_worker.is_some();
             if is_connected {
                 if ui.button("⏹ Disconnect").clicked() {
                     self.disconnect();
@@ -1016,8 +1514,15 @@ impl SwdScopeApp {
             {
                 if self.elf_auto_reload {
                     if let Some(p) = &self.elf_path {
-                        self.elf_reloader =
-                            ElfHotReloader::watch(p.clone(), Duration::from_millis(250)).ok();
+                        match ElfHotReloader::watch(p.clone(), Duration::from_millis(250)) {
+                            Ok(r) => self.elf_reloader = Some(r),
+                            Err(e) => {
+                                self.elf_reloader = None;
+                                self.set_toast(format!("ELF hot-reload watcher error: {e}"));
+                            }
+                        }
+                    } else {
+                        self.set_toast("Load an ELF before enabling Auto-Reload.");
                     }
                 } else {
                     self.elf_reloader = None;
@@ -1071,7 +1576,7 @@ impl SwdScopeApp {
                 self.scope_frozen_manual = false;
                 if let Some(io) = &self.io_worker {
                     io.send_cmd(ControlCmd::Resume);
-                } else {
+                } else if self.serial_worker.is_none() {
                     self.connect_selected_transport();
                 }
                 if let Some(pipe) = &self.pipeline_worker {
@@ -1093,15 +1598,24 @@ impl SwdScopeApp {
                 }
                 self.push_trigger_to_pipeline();
             }
-            if ui
-                .button("📈 Step 5A")
-                .on_hover_text(
-                    "Trigger a 0A -> 5A torque current step response on Virtual FOC Motor",
-                )
-                .clicked()
-                && let Some(io) = &self.io_worker
-            {
-                io.send_cmd(ControlCmd::TriggerStepResponse { target_iq: 5.0 });
+            let mock_session = matches!(self.probe_selection, ProbeSelection::MockFocMotor)
+                && self.io_worker.is_some();
+            if mock_session {
+                if ui
+                    .button("📈 Step 5A")
+                    .on_hover_text(
+                        "Trigger a 0A -> 5A torque current step response on Virtual FOC Motor",
+                    )
+                    .clicked()
+                    && let Some(io) = &self.io_worker
+                {
+                    io.send_cmd(ControlCmd::TriggerStepResponse { target_iq: 5.0 });
+                }
+            } else if matches!(self.probe_selection, ProbeSelection::HardwareProbe(_)) {
+                ui.add_enabled(false, egui::Button::new("📈 Step 5A"))
+                    .on_disabled_hover_text(
+                        "Demo-only shortcut. On hardware use MCP capture_waveform_stats(step_target_iq, step_variable) or write the target register via a matched ELF.",
+                    );
             }
             if ui.button("🗑 Clear").clicked()
                 && let Some(pipe) = &self.pipeline_worker
@@ -1182,6 +1696,7 @@ impl SwdScopeApp {
             trig_changed |= ui
                 .add(
                     egui::DragValue::new(&mut self.trigger_cfg.level)
+                        .range(-1_000_000.0..=1_000_000.0)
                         .speed(0.05)
                         .max_decimals(3),
                 )
@@ -1197,6 +1712,49 @@ impl SwdScopeApp {
                 trig_changed = true;
             }
 
+            ui.label("Window:");
+            trig_changed |= ui
+                .add(
+                    egui::DragValue::new(&mut self.trigger_cfg.window_seconds)
+                        .range(0.001..=60.0)
+                        .speed(0.01)
+                        .max_decimals(3)
+                        .suffix("s"),
+                )
+                .changed();
+            let is_window_cond = matches!(
+                self.trigger_cfg.condition,
+                TriggerCondition::WindowEnter | TriggerCondition::WindowExit
+            );
+            if is_window_cond {
+                ui.label("Band:");
+                trig_changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut self.trigger_cfg.window_band)
+                            .range(0.0..=1_000_000.0)
+                            .speed(0.05)
+                            .max_decimals(3),
+                    )
+                    .changed();
+            }
+            ui.label("Hyst:");
+            trig_changed |= ui
+                .add(
+                    egui::DragValue::new(&mut self.trigger_cfg.hysteresis)
+                        .range(0.0..=1_000_000.0)
+                        .speed(0.01)
+                        .max_decimals(3),
+                )
+                .changed();
+
+            if trig_changed && self.trigger_cfg.enabled && self.trigger_cfg.source_path.is_none()
+            {
+                self.trigger_cfg.source_path = self
+                    .watched
+                    .iter()
+                    .find(|w| !w.stale)
+                    .map(|w| w.var.canonical_path.clone());
+            }
             if trig_changed {
                 self.push_trigger_to_pipeline();
             }
@@ -1468,6 +2026,14 @@ impl SwdScopeApp {
                 }
                 ui.separator();
                 ui.checkbox(&mut self.cursors_enabled, "Cursors (Δt / Δy)");
+                if ui
+                    .checkbox(&mut self.plot_auto_follow, "Follow Live")
+                    .on_hover_text("Auto-scroll the time window; dragging or zooming turns this off so your view stays put")
+                    .changed()
+                    && self.plot_auto_follow
+                {
+                    self.scope_frozen_manual = false;
+                }
             } else {
                 ui.label("X:");
                 let x_lbl = self.var_label_by_id(self.xy_x_var);
@@ -1551,8 +2117,21 @@ impl SwdScopeApp {
             && state_guard.trigger_snapshot.is_some();
 
         let latest_t = state_guard.store.latest_time_s();
-        let t_end = latest_t;
-        let t_start = (t_end - self.timebase_s).max(0.0);
+        let live_end = latest_t;
+        let live_start = (live_end - self.timebase_s).max(0.0);
+        let follow_live = self.plot_auto_follow
+            && !self.scope_frozen_manual
+            && !use_trigger_snapshot
+            && live_end > 0.0;
+        // When not following, query data for the actual frozen viewport rather than the
+        // moving live window, so panned/zoomed waveforms remain visible.
+        let (t_start, t_end) = if !use_trigger_snapshot && !follow_live {
+            self.plot_view_range
+                .filter(|(a, b)| a.is_finite() && b.is_finite() && b > a)
+                .unwrap_or((live_start, live_end))
+        } else {
+            (live_start, live_end)
+        };
 
         // Compute exact cursor coordinates & yA/yB/Δy in BOTH Trigger Snapshot and Time Domain modes!
         let (cursor_a_x, cursor_b_x) = if self.cursors_enabled {
@@ -1695,11 +2274,21 @@ impl SwdScopeApp {
             .allow_drag(true)
             .allow_zoom(true);
 
-        if !self.scope_frozen_manual && !use_trigger_snapshot && t_end > 0.0 {
+        if follow_live {
             plot = plot.include_x(t_start).include_x(t_end);
         }
 
-        plot.show(ui, |plot_ui| {
+        let plot_response = plot.show(ui, |plot_ui| {
+            if follow_live {
+                // egui_plot remembers manual pan/zoom in its own `auto_bounds` memory;
+                // re-enabling Follow Live must explicitly reset it.
+                plot_ui.set_auto_bounds([true, true]);
+            } else if !use_trigger_snapshot {
+                plot_ui.set_auto_bounds([false, false]);
+                if t_end > t_start {
+                    plot_ui.set_plot_bounds_x(t_start..=t_end);
+                }
+            }
             for (name, color, pts) in series {
                 plot_ui.line(
                     Line::new(name, PlotPoints::new(pts))
@@ -1734,6 +2323,20 @@ impl SwdScopeApp {
                 );
             }
         });
+        let user_changed_viewport = plot_response.response.dragged()
+            || (plot_response.response.hovered()
+                && ui
+                    .input(|i| i.zoom_delta() != 1.0 || i.smooth_scroll_delta != egui::Vec2::ZERO));
+        if user_changed_viewport {
+            self.plot_auto_follow = false;
+        }
+        if !use_trigger_snapshot {
+            let range = plot_response.transform.bounds().range_x();
+            let (lo, hi) = (*range.start(), *range.end());
+            if lo.is_finite() && hi.is_finite() && hi > lo {
+                self.plot_view_range = Some((lo, hi));
+            }
+        }
     }
 
     // ---- Panel 3: Watch & Live Tuning ----
@@ -1759,6 +2362,7 @@ impl SwdScopeApp {
             };
 
         let mut writes_to_send: Vec<(WatchVariable, ScalarValue)> = Vec::new();
+        let mut write_errors: Vec<String> = Vec::new();
         let mut remove_idx: Option<usize> = None;
 
         egui::ScrollArea::vertical()
@@ -1829,7 +2433,7 @@ impl SwdScopeApp {
                             if entry.var.value_type.is_bitfield() {
                                 ui.colored_label(Color32::from_rgb(255, 196, 61), "⚡ RMW")
                                     .on_hover_text(
-                                        "Bitfield write uses non-atomic Read-Modify-Write while MCU runs",
+                                        "Bitfield write on SRAM uses non-atomic Read-Modify-Write while the MCU runs (disable interrupts/cache hazards); RMW against peripheral/PPB registers is refused.",
                                     );
                             }
                             let mut slider = egui::Slider::new(
@@ -1843,9 +2447,21 @@ impl SwdScopeApp {
                             }
                             let resp = ui.add(slider);
                             if resp.changed() {
-                                // Pass engineering value directly so transport unscales before integer clamping.
-                                writes_to_send
-                                    .push((entry.var.clone(), ScalarValue::Float(entry.tune_draft)));
+                                let draft = entry.tune_draft;
+                                match entry
+                                    .var
+                                    .value_type
+                                    .try_from_f64(entry.var.unapply_scaling(draft))
+                                {
+                                    Ok(typed) => writes_to_send.push((
+                                        entry.var.clone(),
+                                        ScalarValue::Float(entry.var.apply_scaling(typed.as_f64())),
+                                    )),
+                                    Err(e) => write_errors.push(format!(
+                                        "{} = {draft}: {e}",
+                                        entry.var.canonical_path
+                                    )),
+                                }
                             } else if !resp.dragged() && !resp.has_focus() {
                                 entry.tune_draft = live_val;
                             }
@@ -1861,9 +2477,14 @@ impl SwdScopeApp {
         for (var, val) in writes_to_send {
             self.send_live_write(&var, val);
         }
+        if let Some(err) = write_errors.first() {
+            self.set_toast(format!(
+                "写值被拒绝（{} 个错误）：{err}",
+                write_errors.len()
+            ));
+        }
         if let Some(i) = remove_idx {
-            self.watched.remove(i);
-            self.push_watched_to_io();
+            self.remove_watched_at(i);
         }
     }
 
@@ -1945,16 +2566,34 @@ impl SwdScopeApp {
             ui.weak("Collecting FFT window (>=16 samples)...");
             return;
         };
+        let nonuniform = {
+            let mut min_dt = f64::INFINITY;
+            let mut max_dt = 0.0_f64;
+            for pair in ts.windows(2) {
+                let dt = pair[1] - pair[0];
+                if dt > 0.0 && dt.is_finite() {
+                    min_dt = min_dt.min(dt);
+                    max_dt = max_dt.max(dt);
+                }
+            }
+            min_dt.is_finite() && max_dt / min_dt > 1.5
+        };
 
         ui.horizontal(|ui| {
             ui.colored_label(
                 Color32::from_rgb(0, 224, 150),
                 format!(
-                    "Peak: {:.1} Hz (mag {:.4}) | Fs: {:.0} Hz",
+                    "Peak: {:.1} Hz (mag {:.4}) | Fs estimate: {:.0} Hz (uniform grid)",
                     spec.peak_freq_hz, spec.peak_magnitude, spec.sample_rate_hz
                 ),
             );
         });
+        if nonuniform {
+            ui.colored_label(
+                Color32::from_rgb(255, 196, 61),
+                "⚠ Non-uniform sample spacing / dropped polls detected: FFT assumes a uniform grid, so frequency and magnitude are approximate.",
+            );
+        }
 
         let pts: Vec<[f64; 2]> = spec
             .freqs_hz
@@ -1981,6 +2620,74 @@ impl SwdScopeApp {
     }
 
     // ---- Panel 5: Terminal / Hex Frame Inspector / RTOS Trace ----
+    fn render_uart_controls(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if self.serial_worker.is_some() {
+                ui.label(format!(
+                    "UART active: {} @ {} baud (close to change)",
+                    self.selected_serial_port, self.serial_baudrate
+                ));
+                if ui.small_button("⏹ Close UART").clicked() {
+                    self.serial_worker = None;
+                    if self.io_worker.is_none() {
+                        self.transport_is_serial = false;
+                    }
+                    self.set_toast("Closed UART port");
+                }
+            } else {
+                egui::ComboBox::from_id_salt("uart_port_sel")
+                    .width(150.0)
+                    .selected_text(if self.selected_serial_port.is_empty() {
+                        "UART: <none>".into()
+                    } else {
+                        self.selected_serial_port.clone()
+                    })
+                    .show_ui(ui, |ui| {
+                        for p in &self.available_serial {
+                            ui.selectable_value(&mut self.selected_serial_port, p.clone(), p);
+                        }
+                    });
+                ui.add(
+                    egui::DragValue::new(&mut self.serial_baudrate)
+                        .range(300..=4_000_000)
+                        .speed(1000)
+                        .suffix(" baud"),
+                );
+                if !self.selected_serial_port.is_empty()
+                    && ui.small_button("⚡ Open UART").clicked()
+                {
+                    let port = self.selected_serial_port.clone();
+                    let baud = self.serial_baudrate;
+                    self.open_uart_port(&port, baud);
+                } else if self.selected_serial_port.is_empty() {
+                    ui.weak("No serial ports found (click ↻ in the top bar after plugging in).");
+                }
+            }
+            if self.loaded_protocol.is_some() {
+                ui.separator();
+                if ui
+                    .small_button("Unload protocol (Text mode)")
+                    .on_hover_text("Stop treating UART bytes as binary YAML frames and parse Teleplot/CSV/log text again")
+                    .clicked()
+                {
+                    self.loaded_protocol = None;
+                    self.protocol_path = None;
+                    self.protocol_status = "No protocol.yaml loaded (Text mode)".into();
+                    if let Some(pipe) = &self.pipeline_worker {
+                        pipe.send_cmd(PipelineCmd::SetBinaryProtocol(None));
+                    }
+                    if self
+                        .fft_source_var
+                        .is_some_and(|id| !self.watched.iter().any(|w| w.id == id))
+                    {
+                        self.fft_source_var = self.watched.first().map(|w| w.id);
+                    }
+                    self.set_toast("Unloaded binary protocol; UART is now in Text/Teleplot mode.");
+                }
+            }
+        });
+    }
+
     fn render_terminal_inspector(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.bottom_tab, BottomTab::Logs, "RTT / UART Logs");
@@ -2034,6 +2741,7 @@ impl SwdScopeApp {
                         pipe.send_cmd(PipelineCmd::ClearLogs);
                     }
                 });
+                self.render_uart_controls(ui);
 
                 if let Some(pipe) = &self.pipeline_worker {
                     let filter = self.log_filter.to_ascii_lowercase();
@@ -2043,14 +2751,15 @@ impl SwdScopeApp {
                         .logs
                         .iter()
                         .rev()
-                        .take(150)
                         .filter(|l| {
                             filter.is_empty() || l.text.to_ascii_lowercase().contains(&filter)
                         })
+                        .take(150)
                         .cloned()
                         .collect();
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
+                        .stick_to_bottom(true)
                         .show(ui, |ui| {
                             for line in lines.into_iter().rev() {
                                 ui.monospace(format!(
@@ -2070,19 +2779,13 @@ impl SwdScopeApp {
                     {
                         match ProtocolConfig::load_from_path(&path) {
                             Ok(proto) => {
-                                self.protocol_status = format!(
+                                let status = format!(
                                     "{} ({:?}, {} fields)",
                                     path.file_name().unwrap_or_default().to_string_lossy(),
                                     proto.framing.mode,
                                     proto.fields.len()
                                 );
-                                self.ensure_standalone_pipeline();
-                                if let Some(pipe) = &self.pipeline_worker {
-                                    pipe.send_cmd(PipelineCmd::SetBinaryProtocol(Some(
-                                        proto.clone(),
-                                    )));
-                                }
-                                self.loaded_protocol = Some(proto);
+                                self.apply_loaded_protocol(proto, Some(path.clone()), status);
                             }
                             Err(e) => self.protocol_status = format!("Error: {e}"),
                         }
@@ -2123,7 +2826,11 @@ fields:
                             (&self.loaded_protocol, &self.pipeline_worker)
                             && let Ok(dec) = BinaryFrameDecoder::new(proto.clone())
                         {
-                            let now_us = pipe.state().read().store.latest_time_s() * 1e6;
+                            // Monotonic synthetic device timeline for repeated manual injections.
+                            let next_us =
+                                (self.manual_inject_latest_s * 1e6).round() as u64 + 1_000;
+                            let now_us = next_us as f64;
+                            self.manual_inject_latest_s = now_us * 1e-6;
                             let vals: Vec<f64> = proto
                                 .fields
                                 .iter()
@@ -2143,36 +2850,7 @@ fields:
                     }
                     ui.weak(&self.protocol_status);
                     ui.separator();
-                    egui::ComboBox::from_id_salt("uart_port_sel")
-                        .width(140.0)
-                        .selected_text(if self.selected_serial_port.is_empty() {
-                            "UART: <none>".into()
-                        } else {
-                            self.selected_serial_port.clone()
-                        })
-                        .show_ui(ui, |ui| {
-                            for p in &self.available_serial {
-                                ui.selectable_value(&mut self.selected_serial_port, p.clone(), p);
-                            }
-                        });
-                    ui.add(
-                        egui::DragValue::new(&mut self.serial_baudrate)
-                            .range(9600..=4_000_000)
-                            .speed(1000)
-                            .suffix(" baud"),
-                    );
-                    if self.serial_worker.is_some() {
-                        if ui.small_button("⏹ Close UART").clicked() {
-                            self.serial_worker = None;
-                            self.set_toast("Closed UART port");
-                        }
-                    } else if !self.selected_serial_port.is_empty()
-                        && ui.small_button("⚡ Open UART").clicked()
-                    {
-                        let port = self.selected_serial_port.clone();
-                        let baud = self.serial_baudrate;
-                        self.open_uart_port(&port, baud);
-                    }
+                    self.render_uart_controls(ui);
                 });
 
                 if let Some(pipe) = &self.pipeline_worker {
@@ -2297,6 +2975,15 @@ impl eframe::App for SwdScopeApp {
         self.handle_dropped_files(&ctx);
         self.poll_elf_hot_reload();
         self.poll_serial_worker();
+        let export_result = { self.export_status.lock().take() };
+        if let Some(result) = export_result {
+            match result {
+                Ok((path, rows)) => {
+                    self.set_toast(format!("Exported {rows} CSV rows to {path}"));
+                }
+                Err(err) => self.set_toast(err),
+            }
+        }
 
         egui::Panel::top("swdscope_toolbar")
             .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(6.0))
@@ -2345,6 +3032,10 @@ impl eframe::App for SwdScopeApp {
         // Request VSync repaint whenever SWD/Mock OR standalone UART is actively streaming (60-120 FPS)
         if self.io_worker.is_some() || self.serial_worker.is_some() {
             ctx.request_repaint();
+        } else if self.pipeline_worker.is_some() || self.elf_reloader.is_some() {
+            // Standalone UART/text injection, protocol decoding and ELF hot-reload still
+            // need periodic UI polling even with no live probe worker.
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
 }
@@ -2384,44 +3075,85 @@ fn interpolate_points(pts: &[[f64; 2]], target_x: f64) -> Option<f64> {
 fn write_csv_snapshot(
     snapshots: &[(String, Vec<f64>, Vec<f64>)],
     path: &Path,
-) -> std::io::Result<()> {
+) -> std::io::Result<usize> {
     let mut writer = BufWriter::with_capacity(64 * 1024, std::fs::File::create(path)?);
     write!(writer, "timestamp_s")?;
     for (name, _, _) in snapshots {
-        write!(writer, ",{name}")?;
+        write!(writer, ",{}", csv_escape_cell(name))?;
     }
     writeln!(writer)?;
 
-    let ref_ts = &snapshots[0].1;
+    // Use the longest non-empty channel as the reference time axis; other channels only
+    // contribute values inside their own observed time range (no extrapolation).
+    let Some(ref_idx) = snapshots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.1.is_empty())
+        .max_by_key(|(_, s)| s.1.len())
+        .map(|(i, _)| i)
+    else {
+        writer.flush()?;
+        return Ok(0);
+    };
+    let ref_ts = &snapshots[ref_idx].1;
     let mut cursors = vec![0usize; snapshots.len()];
+    let mut rows = 0usize;
 
     for &t in ref_ts {
         write!(writer, "{t:.9}")?;
         for (ch_idx, (_, ts, ys)) in snapshots.iter().enumerate() {
-            if ts.is_empty() {
+            if ts.is_empty() || ys.len() != ts.len() {
+                write!(writer, ",")?;
+                continue;
+            }
+            if t < ts[0] || t > ts[ts.len() - 1] {
                 write!(writer, ",")?;
                 continue;
             }
             let c = &mut cursors[ch_idx];
-            while *c + 1 < ts.len() && ts[*c + 1] <= t {
+            while *c + 1 < ts.len() && ts[*c + 1] < t {
                 *c += 1;
             }
-            let val = if *c + 1 < ts.len() && ts[*c] < t {
+            let val = if ts[*c] == t || *c + 1 >= ts.len() {
+                ys[*c]
+            } else if ts[*c] < t && *c + 1 < ts.len() {
                 let dt = ts[*c + 1] - ts[*c];
                 if dt.abs() < 1e-12 {
                     ys[*c]
                 } else {
-                    let a = ((t - ts[*c]) / dt).clamp(0.0, 1.0);
+                    let a = (t - ts[*c]) / dt;
                     ys[*c] + a * (ys[*c + 1] - ys[*c])
                 }
             } else {
                 ys[*c]
             };
-            write!(writer, ",{val:.6}")?;
+            if val.is_finite() {
+                write!(writer, ",{val:.6}")?;
+            } else {
+                write!(writer, ",")?;
+            }
         }
         writeln!(writer)?;
+        rows += 1;
     }
-    writer.flush()
+    writer.flush()?;
+    Ok(rows)
+}
+
+fn csv_escape_cell(field: &str) -> String {
+    let mut s = field.to_string();
+    // Neutralize spreadsheet formula injection for firmware-derived channel names.
+    if ['=', '+', '-', '@', '\t', '\r']
+        .iter()
+        .any(|c| s.starts_with(*c))
+    {
+        s.insert(0, '\'');
+    }
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s
+    }
 }
 
 fn default_tune_range(spec: ScalarSpec) -> (f64, f64) {
@@ -2459,5 +3191,35 @@ fn condition_label(c: TriggerCondition) -> &'static str {
         TriggerCondition::Either => "Either ↕",
         TriggerCondition::WindowEnter => "Win Enter",
         TriggerCondition::WindowExit => "Win Exit",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_export_uses_longest_channel_no_extrapolation_and_escapes_names() {
+        let snapshots = vec![
+            ("=cmd,evil".to_string(), vec![1.0, 2.0], vec![7.0, 9.0]),
+            (
+                "short".to_string(),
+                vec![0.0, 1.0, 2.0],
+                vec![10.0, 20.0, 30.0],
+            ),
+        ];
+        let path = std::env::current_dir()
+            .unwrap()
+            .join(format!("swdscope_csv_unit_test_{}.csv", std::process::id()));
+        let rows = write_csv_snapshot(&snapshots, &path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(rows, 3);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "timestamp_s,\"'=cmd,evil\",short");
+        assert_eq!(lines[1], "0.000000000,,10.000000");
+        assert_eq!(lines[2], "1.000000000,7.000000,20.000000");
+        assert_eq!(lines[3], "2.000000000,9.000000,30.000000");
     }
 }

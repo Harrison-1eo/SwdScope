@@ -14,14 +14,16 @@ use swdscope_protocol::{
     BinaryFrameDecoder, TargetSdkDecoder, TargetSdkPacket, TextOutput, TextStreamDecoder,
 };
 use swdscope_timeseries::{
-    DEFAULT_CHANNEL_CAPACITY, TimeSeriesStore, TriggerEngine, TriggerSnapshot, TriggerState,
-    lttb_downsample_buffer,
+    DEFAULT_CHANNEL_CAPACITY, DYNAMIC_CHANNEL_CAPACITY, TimeSeriesStore, TriggerEngine,
+    TriggerSnapshot, TriggerState, lttb_downsample_buffer,
 };
 use swdscope_transport::AuxEvent;
 
 const MAX_LOG_LINES: usize = 2000;
 const MAX_FRAME_RECORDS: usize = 500;
 const MAX_TRACE_EVENTS: usize = 20_000;
+const MAX_DYNAMIC_CHANNELS: usize = 32;
+const MAX_DYNAMIC_NAME_LEN: usize = 128;
 
 /// Commands sent from UI Thread -> Pipeline Worker Thread (Thread 2).
 #[derive(Debug, Clone)]
@@ -31,6 +33,8 @@ pub enum PipelineCmd {
         source_id: Option<VariableId>,
     },
     RearmTrigger,
+    /// Drops a watched channel's buffers when it is removed from the watch list.
+    RemoveChannel(VariableId),
     ClearBuffers,
     ClearLogs,
     ClearTraces,
@@ -163,6 +167,10 @@ impl PipelineWorkerHandle {
     pub fn state(&self) -> &Arc<RwLock<PipelineState>> {
         &self.state
     }
+
+    pub fn state_handle(&self) -> Arc<RwLock<PipelineState>> {
+        Arc::clone(&self.state)
+    }
 }
 
 impl Drop for PipelineWorkerHandle {
@@ -189,6 +197,8 @@ fn pipeline_loop(
     let mut binary_decoder: Option<BinaryFrameDecoder> = None;
     let mut target_sdk_decoder = TargetSdkDecoder::new();
     let mut next_dynamic_id: u32 = 10_000;
+    let mut dynamic_clock_offsets: HashMap<VariableId, DeviceClock> = HashMap::new();
+    let mut dynamic_limit_warned = false;
 
     let mut pending_batches: Vec<SampleBatch> = Vec::with_capacity(256);
 
@@ -202,12 +212,22 @@ fn pipeline_loop(
                     trigger_engine.update_config(config, source_id);
                     let mut st = state.write();
                     st.trigger_state = trigger_engine.state();
-                    st.trigger_snapshot = trigger_engine.latest_snapshot().cloned();
+                    st.trigger_snapshot = None;
                 }
                 PipelineCmd::RearmTrigger => {
                     trigger_engine.rearm();
                     let mut st = state.write();
                     st.trigger_state = trigger_engine.state();
+                    st.trigger_snapshot = None;
+                }
+                PipelineCmd::RemoveChannel(id) => {
+                    trigger_engine.remove_channel(id);
+                    let mut st = state.write();
+                    st.store.remove_channel(id);
+                    if let Some(snapshot) = st.trigger_snapshot.as_mut() {
+                        snapshot.channels.remove(&id);
+                    }
+                    dynamic_clock_offsets.remove(&id);
                 }
                 PipelineCmd::ClearBuffers => {
                     let mut st = state.write();
@@ -215,6 +235,7 @@ fn pipeline_loop(
                     st.trigger_snapshot = None;
                     trigger_engine.rearm();
                     st.trigger_state = trigger_engine.state();
+                    dynamic_clock_offsets.clear();
                 }
                 PipelineCmd::ClearLogs => {
                     state.write().logs.clear();
@@ -232,30 +253,42 @@ fn pipeline_loop(
                                 push_bounded(&mut st.logs, line, MAX_LOG_LINES);
                             }
                             TextOutput::Samples(samples) => {
-                                let mut dyn_batch = SampleBatch {
-                                    timestamp_s: host_now_s,
-                                    device_timestamp_us: None,
-                                    samples: Vec::with_capacity(samples.len()),
-                                };
+                                let dynamic_trigger_enabled =
+                                    trigger_engine.source_id().is_some_and(|id| id.0 >= 10_000);
                                 for s in samples {
-                                    let var_id =
-                                        *st.dynamic_channels.entry(s.name).or_insert_with(|| {
-                                            let id = VariableId(next_dynamic_id);
-                                            next_dynamic_id += 1;
-                                            id
-                                        });
-                                    st.store.push_scalar(var_id, s.timestamp_s, s.value);
-                                    dyn_batch.timestamp_s = s.timestamp_s;
-                                    dyn_batch.samples.push(SamplePoint {
-                                        var_id,
-                                        value: s.value,
-                                        raw: ScalarValue::Float(s.value),
-                                    });
-                                }
-                                if !dyn_batch.samples.is_empty()
-                                    && trigger_engine.process_batch(&dyn_batch)
-                                {
-                                    st.trigger_snapshot = trigger_engine.latest_snapshot().cloned();
+                                    if let Some(var_id) = ensure_dynamic_channel(
+                                        &mut st,
+                                        &s.name,
+                                        &mut next_dynamic_id,
+                                        &mut dynamic_limit_warned,
+                                        host_now_s,
+                                    ) {
+                                        let mapped = map_dynamic_timestamp(
+                                            &mut dynamic_clock_offsets,
+                                            var_id,
+                                            s.timestamp_s,
+                                            s.has_device_timestamp,
+                                            host_now_s,
+                                        );
+                                        let stored_t = st.store.push_scalar_with_capacity(
+                                            var_id,
+                                            mapped,
+                                            s.value,
+                                            DYNAMIC_CHANNEL_CAPACITY,
+                                        );
+                                        feed_dynamic_sample_to_trigger(
+                                            &mut trigger_engine,
+                                            &mut st,
+                                            dynamic_trigger_enabled,
+                                            None,
+                                            stored_t,
+                                            SamplePoint {
+                                                var_id,
+                                                value: s.value,
+                                                raw: ScalarValue::Float(s.value),
+                                            },
+                                        );
+                                    }
                                 }
                                 st.trigger_state = trigger_engine.state();
                             }
@@ -263,7 +296,38 @@ fn pipeline_loop(
                     }
                 }
                 PipelineCmd::SetBinaryProtocol(cfg_opt) => {
-                    binary_decoder = cfg_opt.and_then(|c| BinaryFrameDecoder::new(c).ok());
+                    binary_decoder = match cfg_opt {
+                        Some(c) => match BinaryFrameDecoder::new(c) {
+                            Ok(d) => Some(d),
+                            Err(e) => {
+                                let mut st = state.write();
+                                push_bounded(
+                                    &mut st.logs,
+                                    TerminalLine {
+                                        timestamp_s: host_now_s,
+                                        source: "Protocol".into(),
+                                        text: format!("[WARN] Failed to load binary protocol: {e}"),
+                                    },
+                                    MAX_LOG_LINES,
+                                );
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                    // A protocol switch invalidates previously discovered channels and
+                    // their clock normalization offsets.
+                    let mut st = state.write();
+                    let old_dynamic_ids: Vec<VariableId> =
+                        st.dynamic_channels.values().copied().collect();
+                    for id in old_dynamic_ids {
+                        st.store.remove_channel(id);
+                    }
+                    st.dynamic_channels.clear();
+                    st.protocol_frames_ok = 0;
+                    st.protocol_crc_errors = 0;
+                    dynamic_clock_offsets.clear();
+                    dynamic_limit_warned = false;
                 }
                 PipelineCmd::InjectBinaryBytes(bytes) => {
                     if let Some(dec) = binary_decoder.as_mut() {
@@ -277,27 +341,48 @@ fn pipeline_loop(
                             if !crc_ok || frame.signals.is_empty() {
                                 continue;
                             }
-                            let mut dyn_batch = SampleBatch {
-                                timestamp_s: frame.timestamp_s,
-                                device_timestamp_us: frame.device_timestamp_us,
-                                samples: Vec::with_capacity(frame.signals.len()),
+                            let has_device_ts = frame.device_timestamp_us.is_some();
+                            let dynamic_trigger_enabled =
+                                trigger_engine.source_id().is_some_and(|id| id.0 >= 10_000);
+                            let ts_s = if has_device_ts {
+                                frame.timestamp_s
+                            } else {
+                                host_now_s
                             };
                             for (name, val, _) in frame.signals {
-                                let var_id =
-                                    *st.dynamic_channels.entry(name).or_insert_with(|| {
-                                        let id = VariableId(next_dynamic_id);
-                                        next_dynamic_id += 1;
-                                        id
-                                    });
-                                st.store.push_scalar(var_id, frame.timestamp_s, val);
-                                dyn_batch.samples.push(SamplePoint {
-                                    var_id,
-                                    value: val,
-                                    raw: ScalarValue::Float(val),
-                                });
-                            }
-                            if trigger_engine.process_batch(&dyn_batch) {
-                                st.trigger_snapshot = trigger_engine.latest_snapshot().cloned();
+                                if let Some(var_id) = ensure_dynamic_channel(
+                                    &mut st,
+                                    &name,
+                                    &mut next_dynamic_id,
+                                    &mut dynamic_limit_warned,
+                                    host_now_s,
+                                ) {
+                                    let mapped = map_dynamic_timestamp(
+                                        &mut dynamic_clock_offsets,
+                                        var_id,
+                                        ts_s,
+                                        has_device_ts,
+                                        host_now_s,
+                                    );
+                                    let stored_t = st.store.push_scalar_with_capacity(
+                                        var_id,
+                                        mapped,
+                                        val,
+                                        DYNAMIC_CHANNEL_CAPACITY,
+                                    );
+                                    feed_dynamic_sample_to_trigger(
+                                        &mut trigger_engine,
+                                        &mut st,
+                                        dynamic_trigger_enabled,
+                                        frame.device_timestamp_us,
+                                        stored_t,
+                                        SamplePoint {
+                                            var_id,
+                                            value: val,
+                                            raw: ScalarValue::Float(val),
+                                        },
+                                    );
+                                }
                             }
                             st.trigger_state = trigger_engine.state();
                         }
@@ -366,17 +451,44 @@ fn pipeline_loop(
                                 }
                                 TextOutput::Samples(samples) => {
                                     let mut st = state.write();
+                                    let dynamic_trigger_enabled =
+                                        trigger_engine.source_id().is_some_and(|id| id.0 >= 10_000);
                                     for s in samples {
-                                        let var_id = *st
-                                            .dynamic_channels
-                                            .entry(s.name)
-                                            .or_insert_with(|| {
-                                                let id = VariableId(next_dynamic_id);
-                                                next_dynamic_id += 1;
-                                                id
-                                            });
-                                        st.store.push_scalar(var_id, s.timestamp_s, s.value);
+                                        if let Some(var_id) = ensure_dynamic_channel(
+                                            &mut st,
+                                            &s.name,
+                                            &mut next_dynamic_id,
+                                            &mut dynamic_limit_warned,
+                                            host_now_s,
+                                        ) {
+                                            let mapped = map_dynamic_timestamp(
+                                                &mut dynamic_clock_offsets,
+                                                var_id,
+                                                s.timestamp_s,
+                                                s.has_device_timestamp,
+                                                host_now_s,
+                                            );
+                                            let stored_t = st.store.push_scalar_with_capacity(
+                                                var_id,
+                                                mapped,
+                                                s.value,
+                                                DYNAMIC_CHANNEL_CAPACITY,
+                                            );
+                                            feed_dynamic_sample_to_trigger(
+                                                &mut trigger_engine,
+                                                &mut st,
+                                                dynamic_trigger_enabled,
+                                                None,
+                                                stored_t,
+                                                SamplePoint {
+                                                    var_id,
+                                                    value: s.value,
+                                                    raw: ScalarValue::Float(s.value),
+                                                },
+                                            );
+                                        }
                                     }
+                                    st.trigger_state = trigger_engine.state();
                                 }
                             }
                         }
@@ -394,16 +506,45 @@ fn pipeline_loop(
                                 } => {
                                     let ts_s = timestamp_us as f64 * 1e-6;
                                     let mut st = state.write();
+                                    let dynamic_trigger_enabled =
+                                        trigger_engine.source_id().is_some_and(|id| id.0 >= 10_000);
                                     for (ch_idx, val) in values.into_iter().enumerate() {
                                         let name = format!("rtt_ch1[{ch_idx}]");
-                                        let var_id =
-                                            *st.dynamic_channels.entry(name).or_insert_with(|| {
-                                                let id = VariableId(next_dynamic_id);
-                                                next_dynamic_id += 1;
-                                                id
-                                            });
-                                        st.store.push_scalar(var_id, ts_s, val as f64);
+                                        if let Some(var_id) = ensure_dynamic_channel(
+                                            &mut st,
+                                            &name,
+                                            &mut next_dynamic_id,
+                                            &mut dynamic_limit_warned,
+                                            host_now_s,
+                                        ) {
+                                            let mapped = map_dynamic_timestamp(
+                                                &mut dynamic_clock_offsets,
+                                                var_id,
+                                                ts_s,
+                                                true,
+                                                host_now_s,
+                                            );
+                                            let stored_t = st.store.push_scalar_with_capacity(
+                                                var_id,
+                                                mapped,
+                                                val as f64,
+                                                DYNAMIC_CHANNEL_CAPACITY,
+                                            );
+                                            feed_dynamic_sample_to_trigger(
+                                                &mut trigger_engine,
+                                                &mut st,
+                                                dynamic_trigger_enabled,
+                                                Some(timestamp_us),
+                                                stored_t,
+                                                SamplePoint {
+                                                    var_id,
+                                                    value: val as f64,
+                                                    raw: ScalarValue::Float(val as f64),
+                                                },
+                                            );
+                                        }
                                     }
+                                    st.trigger_state = trigger_engine.state();
                                 }
                             }
                         }
@@ -437,4 +578,226 @@ fn push_bounded<T>(deque: &mut VecDeque<T>, item: T, max_len: usize) {
         deque.pop_front();
     }
     deque.push_back(item);
+}
+
+/// Returns a stable dynamic VariableId for a parsed channel name, enforcing a global
+/// channel-count and name-length budget so noisy UART/RTT data cannot OOM the app.
+fn ensure_dynamic_channel(
+    st: &mut PipelineState,
+    raw_name: &str,
+    next_id: &mut u32,
+    warned: &mut bool,
+    host_now_s: f64,
+) -> Option<VariableId> {
+    let clean: String = raw_name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_DYNAMIC_NAME_LEN)
+        .collect();
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some(id) = st.dynamic_channels.get(&clean) {
+        return Some(*id);
+    }
+    if st.dynamic_channels.len() >= MAX_DYNAMIC_CHANNELS {
+        if !*warned {
+            *warned = true;
+            push_bounded(
+                &mut st.logs,
+                TerminalLine {
+                    timestamp_s: host_now_s,
+                    source: "Protocol".into(),
+                    text: format!(
+                        "[WARN] Dynamic channel limit ({MAX_DYNAMIC_CHANNELS}) reached; ignoring '{clean}' and further new names"
+                    ),
+                },
+                MAX_LOG_LINES,
+            );
+        }
+        return None;
+    }
+    let id = VariableId(*next_id);
+    *next_id = next_id.wrapping_add(1);
+    if *next_id < 10_000 {
+        *next_id = 10_000;
+    }
+    st.dynamic_channels.insert(clean, id);
+    Some(id)
+}
+
+/// Feeds one dynamically decoded sample to the trigger engine only when a dynamic channel
+/// is explicitly its source. Each sample carries its own stored timestamp (never a batch-wide
+/// last timestamp), so multi-sample text lines / binary frames cannot collapse trigger timing.
+fn feed_dynamic_sample_to_trigger(
+    trigger_engine: &mut TriggerEngine,
+    st: &mut PipelineState,
+    enabled: bool,
+    device_timestamp_us: Option<u64>,
+    stored_t: f64,
+    sample: SamplePoint,
+) {
+    if !enabled {
+        return;
+    }
+    let batch = SampleBatch {
+        timestamp_s: stored_t,
+        device_timestamp_us,
+        samples: vec![sample],
+    };
+    if trigger_engine.process_batch(&batch) {
+        st.trigger_snapshot = trigger_engine.latest_snapshot().cloned();
+    }
+}
+
+#[derive(Default)]
+struct DeviceClock {
+    offset: f64,
+    last_raw_s: f64,
+    last_mapped_s: f64,
+}
+
+/// Normalizes device-originated timestamps to the host session timeline on first sight,
+/// keeping SWD host-time channels and UART/RTT device-time channels in one plot window.
+/// Subsequent samples preserve spacing via the stored offset; a backwards device reset
+/// re-anchors to host arrival time, and duplicates advance by only one microsecond.
+/// Host-arrival timestamps are never clamped backwards (a chunk may contain many lines).
+fn map_dynamic_timestamp(
+    clocks: &mut HashMap<VariableId, DeviceClock>,
+    id: VariableId,
+    ts_s: f64,
+    device_timestamp: bool,
+    host_now_s: f64,
+) -> f64 {
+    let now = if host_now_s.is_finite() {
+        host_now_s.max(0.0)
+    } else {
+        0.0
+    };
+    if device_timestamp && ts_s.is_finite() {
+        if let Some(clock) = clocks.get_mut(&id) {
+            if ts_s < clock.last_raw_s {
+                clock.offset = now - ts_s;
+            }
+            let mut mapped = ts_s + clock.offset;
+            if !mapped.is_finite() || mapped <= clock.last_mapped_s {
+                let base = if mapped.is_finite() {
+                    mapped
+                } else {
+                    clock.last_mapped_s
+                };
+                clock.offset += (clock.last_mapped_s + 1e-6) - base;
+                mapped = clock.last_mapped_s + 1e-6;
+            }
+            clock.last_raw_s = ts_s;
+            clock.last_mapped_s = mapped;
+            mapped
+        } else {
+            clocks.insert(
+                id,
+                DeviceClock {
+                    offset: now - ts_s,
+                    last_raw_s: ts_s,
+                    last_mapped_s: now,
+                },
+            );
+            now
+        }
+    } else if ts_s.is_finite() && ts_s >= 0.0 {
+        ts_s
+    } else {
+        now
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_channels_are_bounded_and_long_names_are_clamped() {
+        let mut st = PipelineState::default();
+        let mut next_id = 10_000u32;
+        let mut warned = false;
+        for i in 0..MAX_DYNAMIC_CHANNELS {
+            let name = format!("sig_{i}");
+            assert!(
+                ensure_dynamic_channel(&mut st, &name, &mut next_id, &mut warned, 1.0).is_some()
+            );
+        }
+        assert_eq!(st.dynamic_channels.len(), MAX_DYNAMIC_CHANNELS);
+        assert!(
+            ensure_dynamic_channel(&mut st, "overflow_sig", &mut next_id, &mut warned, 1.0)
+                .is_none()
+        );
+        assert!(warned);
+        assert_eq!(
+            st.logs
+                .iter()
+                .filter(|l| l.text.contains("Dynamic channel limit"))
+                .count(),
+            1
+        );
+        // Existing channels remain addressable even after the cap is reached.
+        assert_eq!(
+            ensure_dynamic_channel(&mut st, "sig_0", &mut next_id, &mut warned, 1.0),
+            Some(VariableId(10_000))
+        );
+
+        let mut st2 = PipelineState::default();
+        let mut next2 = 10_000u32;
+        let mut warned2 = false;
+        let long = "x".repeat(MAX_DYNAMIC_NAME_LEN + 50);
+        let id1 = ensure_dynamic_channel(&mut st2, &long, &mut next2, &mut warned2, 1.0).unwrap();
+        let id2 = ensure_dynamic_channel(&mut st2, &long, &mut next2, &mut warned2, 1.0).unwrap();
+        assert_eq!(id1, id2);
+        assert_eq!(st2.dynamic_channels.len(), 1);
+        assert!(
+            st2.dynamic_channels.keys().next().unwrap().chars().count() == MAX_DYNAMIC_NAME_LEN
+        );
+    }
+
+    #[test]
+    fn device_timestamps_are_mapped_once_to_host_timeline() {
+        let mut offsets = HashMap::new();
+        let id = VariableId(10_000);
+        let first = map_dynamic_timestamp(&mut offsets, id, 5.0, true, 100.0);
+        assert!((first - 100.0).abs() < 1e-9);
+        let second = map_dynamic_timestamp(&mut offsets, id, 6.25, true, 503.0);
+        assert!((second - 101.25).abs() < 1e-9);
+        assert_eq!(offsets.len(), 1);
+
+        let other = VariableId(10_001);
+        let other_first = map_dynamic_timestamp(&mut offsets, other, 50.0, true, 200.0);
+        assert!((other_first - 200.0).abs() < 1e-9);
+        assert!(
+            (map_dynamic_timestamp(&mut offsets, other, 50.5, true, 201.0) - 200.5).abs() < 1e-9
+        );
+
+        // Arrival-time samples are kept on the host timeline without backwards clamping.
+        assert_eq!(
+            map_dynamic_timestamp(&mut offsets, id, 90.0, false, 105.0),
+            90.0
+        );
+        assert_eq!(
+            map_dynamic_timestamp(&mut offsets, id, 500.0, false, 105.0),
+            500.0
+        );
+
+        // Device timer reset re-anchors to host arrival time and preserves post-reset spacing.
+        let reset = map_dynamic_timestamp(&mut offsets, id, 0.0, true, 504.0);
+        assert!((reset - 504.0).abs() < 1e-9, "reset mapped to {reset}");
+        let after = map_dynamic_timestamp(&mut offsets, id, 0.25, true, 504.2);
+        assert!(
+            (after - 504.25).abs() < 1e-9,
+            "post-reset mapped to {after}"
+        );
+        // Duplicate raw timestamps advance by only one microsecond.
+        let dup = map_dynamic_timestamp(&mut offsets, id, 0.25, true, 504.21);
+        assert!(
+            (dup - after - 1e-6).abs() < 1e-9,
+            "duplicate mapped to {dup}"
+        );
+    }
 }
