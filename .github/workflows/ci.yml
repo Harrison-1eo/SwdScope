@@ -4,37 +4,59 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  msrv:
+    name: Minimum supported Rust (1.96)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, pinned 2026-12-18
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev pkg-config libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev clang lld
+      - name: Check the declared MSRV with locked dependencies
+        run: cargo check --workspace --all-targets --locked
+
   test-and-lint:
     name: Test & Clippy (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-24.04, macos-15, windows-2022]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, pinned 2026-12-18
         with:
+          toolchain: 1.96.0
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install Linux system libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libudev-dev pkg-config libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev clang lld
+          sudo apt-get install -y libudev-dev pkg-config libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev clang lld
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run unit and integration tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
       - name: Run headless end-to-end benchmark
-        run: cargo run --bin swdscope -- --headless-bench
+        run: cargo run --locked --bin swdscope -- --headless-bench
       - name: Verify C99/C11 Target SDK compiles cleanly
         if: runner.os != 'Windows'
         run: |
@@ -75,3 +97,129 @@ jobs:
             exit 1
           fi
           grep -q "needs a transport" /tmp/sdk_ci_no_sink.log
+      - name: Verify C++17 Target SDK compiles cleanly
+        if: runner.os != 'Windows'
+        run: |
+          cat << 'EOF' > /tmp/sdk_ci_cpp.cpp
+          #define SWDSCOPE_IMPLEMENTATION
+          #define SWDSCOPE_USE_INTERNAL_RING
+          #include "target-sdk/c/swdscope_target.h"
+          int main() {
+              SWDSCOPE_CAPTURE(1000u, 1.0f, 2.0f, 3.0f);
+              SWDSCOPE_TRACE_BEGIN(1010u, 1u);
+              SWDSCOPE_TRACE_END(1020u, 1u);
+              return 0;
+          }
+          EOF
+          c++ -std=c++17 -Wall -Wextra -Werror -pedantic -I. /tmp/sdk_ci_cpp.cpp -o /tmp/sdk_ci_cpp && /tmp/sdk_ci_cpp
+      - name: Use MSVC developer toolchain
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      - name: Verify C11 Target SDK compiles cleanly (MSVC)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          @'
+          #define SWDSCOPE_IMPLEMENTATION
+          #define SWDSCOPE_USE_INTERNAL_RING
+          #include "target-sdk/c/swdscope_target.h"
+          int main(void) {
+              SWDSCOPE_CAPTURE(1000u, 1.0f, 2.0f, 3.0f);
+              SWDSCOPE_TRACE_BEGIN(1010u, 1u);
+              SWDSCOPE_TRACE_END(1020u, 1u);
+              return 0;
+          }
+          '@ | Set-Content -Path sdk_ci_msvc.c -Encoding ascii
+          cl /nologo /std:c11 /experimental:c11atomics /W4 /WX /I. sdk_ci_msvc.c /Fe:sdk_ci_msvc.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\sdk_ci_msvc.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify C++17 Target SDK compiles cleanly (MSVC)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          @'
+          #define SWDSCOPE_IMPLEMENTATION
+          #define SWDSCOPE_USE_INTERNAL_RING
+          #include "target-sdk/c/swdscope_target.h"
+          int main() {
+              SWDSCOPE_CAPTURE(1000u, 1.0f, 2.0f, 3.0f);
+              SWDSCOPE_TRACE_BEGIN(1010u, 1u);
+              SWDSCOPE_TRACE_END(1020u, 1u);
+              return 0;
+          }
+          '@ | Set-Content -Path sdk_ci_msvc.cpp -Encoding ascii
+          cl /nologo /std:c++17 /EHsc /W4 /WX /I. sdk_ci_msvc.cpp /Fe:sdk_ci_msvc_cpp.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\sdk_ci_msvc_cpp.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  release-package-smoke:
+    name: Release package dry-run (Linux x86-64, glibc 2.39 baseline)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, pinned 2026-12-18
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev pkg-config libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev clang lld
+      - name: Build release binary
+        run: cargo build --release --locked --bin swdscope
+      - name: Verify all workspace crates can be packaged
+        run: cargo package --workspace --locked --no-verify
+      - name: Verify third-party notices are up to date
+        run: python3 scripts/generate_third_party_notices.py --check
+      - name: Verify single-source legal files and reject per-crate duplicates
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          duplicates=(crates/*/LICEN* crates/*/COPYING* crates/*/NOTICE* crates/*/THIRD_PARTY* crates/*/SOURCE-OFFER*)
+          if [ "${#duplicates[@]}" -ne 0 ]; then
+            echo "::error::duplicate per-crate license/notice entries: ${duplicates[*]}"
+            exit 1
+          fi
+          for required in LICENSE-APACHE LICENSE-MIT LICENSES/MPL-2.0.txt LICENSES/SOURCE-OFFER.md THIRD_PARTY_NOTICES.md; do
+            test -s "$required"
+          done
+      - name: Assemble archive and verify contents/checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); print(next(p["version"] for p in m["packages"] if p["name"] == "swdscope"))')"
+          rm -rf dist/package
+          mkdir -p dist/package
+          cp target/release/swdscope dist/package/
+          cp README.md README.zh-CN.md CHANGELOG.md THIRD_PARTY_NOTICES.md LICENSE-APACHE LICENSE-MIT dist/package/
+          cp -R target-sdk examples docs LICENSES dist/package/
+          test -s dist/package/LICENSES/MPL-2.0.txt
+          test -s dist/package/LICENSES/SOURCE-OFFER.md
+          test "$(dist/package/swdscope --version)" = "swdscope ${VERSION}"
+          test -s dist/package/target-sdk/c/swdscope_target.h
+          test -s dist/package/CHANGELOG.md
+          test -s dist/package/THIRD_PARTY_NOTICES.md
+          ldd dist/package/swdscope > dist/ldd.txt
+          if grep -q "not found" dist/ldd.txt; then cat dist/ldd.txt; exit 1; fi
+          tar -czf dist/swdscope-release-smoke.tar.gz -C dist/package .
+          sha256sum dist/swdscope-release-smoke.tar.gz > dist/swdscope-release-smoke.tar.gz.sha256
+          (cd dist && sha256sum -c swdscope-release-smoke.tar.gz.sha256)
+          tar -tzf dist/swdscope-release-smoke.tar.gz | grep -q '^\./swdscope$'
+          tar -tzf dist/swdscope-release-smoke.tar.gz | grep -q '^\./THIRD_PARTY_NOTICES.md$'
+
+  dependency-audit:
+    name: Dependency advisory audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, pinned 2026-12-18
+        with:
+          toolchain: 1.96.0
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-audit@0.23.0
+      - name: Audit locked dependencies against RustSec advisories
+        run: cargo audit
