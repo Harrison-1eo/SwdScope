@@ -1,14 +1,19 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod panels;
 mod pipeline;
 mod theme;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use clap::Parser;
-use swdscope_core::{ActiveVar, ControlCmd, TriggerConfig, VariableId};
+use swdscope_core::{
+    ActiveVar, ControlCmd, ProjectConfig, TransportKindConfig, TriggerConfig, VariableId,
+};
 use swdscope_mcp::{McpServerConfig, run_stdio_mcp_server};
 use swdscope_timeseries::{
     ChannelBuffer, MAX_CHANNEL_CAPACITY, WindowFunction, compute_fft_spectrum,
@@ -17,7 +22,7 @@ use swdscope_timeseries::{
 use swdscope_trace::encode_pftrace;
 use swdscope_transport::{
     MockFocMotorTarget, TransportWorkerConfig, TransportWorkerHandle, list_available_probes,
-    list_serial_ports,
+    try_list_serial_ports,
 };
 
 use crate::app::{AppLaunchOptions, SwdScopeApp};
@@ -31,11 +36,11 @@ use crate::pipeline::PipelineWorkerHandle;
 )]
 struct Cli {
     /// Start in headless stdio MCP Server mode for AI agents (Claude / Cursor / Antigravity)
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["demo", "headless_bench", "list_probes"])]
     mcp: bool,
 
     /// Launch immediately into Demo Mode (Virtual FOC Motor & PID Simulator)
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["elf", "config"])]
     demo: bool,
 
     /// Path to firmware .elf binary for symbol inspection & hot-reload
@@ -63,7 +68,183 @@ struct Cli {
     headless_bench: bool,
 }
 
+#[cfg(all(windows, not(debug_assertions)))]
+unsafe extern "system" {
+    fn AttachConsole(process_id: u32) -> i32;
+    fn GetStdHandle(std_handle: u32) -> *mut core::ffi::c_void;
+    fn GetFileType(file_handle: *mut core::ffi::c_void) -> u32;
+}
+
+/// The release GUI uses the Windows GUI subsystem so double-clicking never flashes
+/// a console window. CLI modes inherit a console handle from their parent terminal
+/// so `--help`, `--version`, `--list-probes`, `--headless-bench` and `--mcp` keep
+/// working exactly like the debug console build.
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_parent_console_if_cli() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has_cli_flag = args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--mcp" | "--list-probes" | "--headless-bench" | "--help" | "-h" | "--version" | "-V"
+        )
+    });
+    let has_gui_flag = args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--demo" | "--elf" | "--config"));
+    // Pipes and files already carry usable stdout/stderr handles (MCP clients,
+    // shells capturing output, CI). Leave them untouched; only attach to a parent
+    // console when the GUI-subsystem process has no redirected I/O.
+    let stdout_or_stderr_is_redirected = unsafe {
+        let stdout = GetStdHandle(-11i32 as u32);
+        let stderr = GetStdHandle(-12i32 as u32);
+        (!stdout.is_null() && GetFileType(stdout) != 0)
+            || (!stderr.is_null() && GetFileType(stderr) != 0)
+    };
+    if (has_cli_flag || !has_gui_flag) && !stdout_or_stderr_is_redirected {
+        // ATTACH_PARENT_PROCESS = -1. Failure simply means there is no parent
+        // console (Explorer launch), which is the normal silent-GUI case.
+        unsafe {
+            let _ = AttachConsole(u32::MAX);
+        }
+    }
+}
+
+#[cfg(all(windows, not(debug_assertions)))]
+struct AppendLogWriter(std::path::PathBuf);
+
+#[cfg(all(windows, not(debug_assertions)))]
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for AppendLogWriter {
+    type Writer = std::fs::File;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.0)
+            .unwrap_or_else(|_| {
+                let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(null)
+                    .expect("open platform null device")
+            })
+    }
+}
+
+/// Resolve the diagnostic log location with explicit override precedence, then
+/// per-user LocalAppData, then a temporary-directory fallback. Empty environment
+/// variables are treated as unset.
+#[cfg(any(test, all(windows, not(debug_assertions))))]
+fn diagnostic_log_path(
+    override_path: Option<std::ffi::OsString>,
+    local_app_data: Option<std::ffi::OsString>,
+) -> PathBuf {
+    if let Some(path) = override_path
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    {
+        return path;
+    }
+    local_app_data
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("SwdScope")
+        .join("logs")
+        .join("swdscope.log")
+}
+
+/// Unconditionally append one diagnostic record, creating the file on first use.
+/// Used by the startup marker and the panic hook so a release GUI (which has no
+/// console stdout/stderr) always leaves a useful file even with no tracing events.
+#[cfg(any(test, all(windows, not(debug_assertions))))]
+fn append_diagnostic_log(path: &std::path::Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(file, "{line}")?;
+    file.flush()
+}
+
+#[cfg(all(windows, not(debug_assertions)))]
+fn resolve_gui_log_path() -> PathBuf {
+    diagnostic_log_path(
+        std::env::var_os("SWDSCOPE_LOG_FILE"),
+        std::env::var_os("LOCALAPPDATA"),
+    )
+}
+
+/// Debug builds and non-Windows platforms keep diagnostic logs on the console.
+/// Release Windows GUI builds append to `%LOCALAPPDATA%\\SwdScope\\logs\\swdscope.log`
+/// (or `SWDSCOPE_LOG_FILE`) because a GUI-subsystem process has no console stdout.
+fn init_gui_tracing() {
+    #[cfg(all(windows, not(debug_assertions)))]
+    {
+        let path = resolve_gui_log_path();
+        let startup = format!(
+            "[startup] SwdScope {} process={} diagnostic log initialized",
+            env!("CARGO_PKG_VERSION"),
+            std::process::id()
+        );
+        let _ = append_diagnostic_log(&path, &startup);
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(AppendLogWriter(path.clone()))
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            )
+            .init();
+        tracing::info!(
+            version = env!("CARGO_PKG_VERSION"),
+            pid = std::process::id(),
+            log_file = %path.display(),
+            "SwdScope GUI starting"
+        );
+        let panic_log_path = path;
+        let previous_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let location = info
+                .location()
+                .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+                .unwrap_or_else(|| "<unknown location>".into());
+            let payload = if let Some(message) = info.payload().downcast_ref::<&str>() {
+                (*message).to_string()
+            } else if let Some(message) = info.payload().downcast_ref::<String>() {
+                message.clone()
+            } else {
+                "<non-string panic payload>".into()
+            };
+            let thread = std::thread::current();
+            let line = format!(
+                "[panic] thread '{}' at {location}: {payload}",
+                thread.name().unwrap_or("<unnamed>")
+            );
+            let _ = append_diagnostic_log(&panic_log_path, &line);
+            previous_hook(info);
+        }));
+    }
+    #[cfg(not(all(windows, not(debug_assertions))))]
+    {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            )
+            .init();
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(all(windows, not(debug_assertions)))]
+    attach_parent_console_if_cli();
     let cli = Cli::parse();
 
     if cli.mcp {
@@ -72,35 +253,41 @@ fn main() -> Result<()> {
             .with_writer(std::io::stderr)
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
             .init();
-        return run_stdio_mcp_server(McpServerConfig {
-            elf_path: cli.elf,
-            chip: cli.chip,
-            probe_selector: cli.probe,
-            swd_speed_khz: 4000,
-        });
+        let mcp_cfg = build_mcp_config(&cli)?;
+        return run_stdio_mcp_server(mcp_cfg);
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
-
     if cli.list_probes {
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .init();
         let probes = list_available_probes();
         println!("Detected SWD/JTAG probes ({}):", probes.len());
         for p in probes {
             println!("  - {} [selector={}]", p.identifier, p.selector);
         }
-        let ports = list_serial_ports();
-        println!("Detected serial ports ({}):", ports.len());
-        for p in ports {
-            println!("  - {} ({})", p.port_name, p.description);
+        match try_list_serial_ports() {
+            Ok(ports) => {
+                println!("Detected serial ports ({}):", ports.len());
+                for p in ports {
+                    println!("  - {} ({})", p.port_name, p.description);
+                }
+            }
+            Err(e) => {
+                eprintln!("Serial port enumeration failed: {e}");
+            }
         }
         return Ok(());
     }
 
     if cli.headless_bench {
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .init();
         return run_headless_benchmark();
     }
+
+    init_gui_tracing();
 
     let opts = AppLaunchOptions {
         start_demo: cli.demo,
@@ -123,6 +310,74 @@ fn main() -> Result<()> {
         Box::new(move |cc| Ok(Box::new(SwdScopeApp::new(cc, opts)))),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))
+}
+
+fn build_mcp_config(cli: &Cli) -> Result<McpServerConfig> {
+    let mut cfg = McpServerConfig {
+        elf_path: cli.elf.clone(),
+        chip: cli.chip.clone(),
+        probe_selector: cli.probe.clone(),
+        swd_speed_khz: 4000,
+        memory_regions: Vec::new(),
+        tune_ranges: HashMap::new(),
+        disable_rtt: false,
+    };
+    let Some(config_path) = cli.config.as_deref() else {
+        return Ok(cfg);
+    };
+    let project = ProjectConfig::load_from_path(config_path)?;
+    if cfg.elf_path.is_none() {
+        let base = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        cfg.elf_path = project.elf_path.as_ref().map(|p| {
+            if p.is_absolute() {
+                p.clone()
+            } else {
+                base.join(p)
+            }
+        });
+    }
+    cfg.memory_regions = project.memory_regions.clone();
+    let mut tune_ranges: HashMap<String, (f64, f64)> = HashMap::new();
+    for ch in &project.channels {
+        if let Some(range) = ch.tune_min.zip(ch.tune_max)
+            && let Some(previous) = tune_ranges.insert(ch.canonical_path.clone(), range)
+            && previous != range
+        {
+            anyhow::bail!(
+                "project defines conflicting tuning ranges for '{}': {previous:?} vs {range:?}",
+                ch.canonical_path
+            );
+        }
+    }
+    cfg.tune_ranges = tune_ranges;
+    match project.transport {
+        TransportKindConfig::ProbeRs {
+            probe_selector,
+            chip,
+            speed_khz,
+            enable_rtt,
+            ..
+        } => {
+            if cfg.chip.is_none() {
+                cfg.chip = Some(chip);
+            }
+            if cfg.probe_selector.is_none() {
+                cfg.probe_selector = probe_selector;
+            }
+            cfg.swd_speed_khz = speed_khz;
+            cfg.disable_rtt = !enable_rtt;
+        }
+        TransportKindConfig::MockFocMotor => {}
+        TransportKindConfig::Serial { .. } => {
+            anyhow::bail!(
+                "--mcp supports mock_foc_motor and probe_rs projects, not a serial-transport project"
+            );
+        }
+    }
+    Ok(cfg)
 }
 
 fn run_headless_benchmark() -> Result<()> {
@@ -242,4 +497,46 @@ fn run_headless_benchmark() -> Result<()> {
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn diagnostic_log_creates_appends_and_resolves_paths() {
+        let dir =
+            std::env::temp_dir().join(format!("swdscope_diag_log_test_{}", std::process::id()));
+        let path = dir.join("nested").join("swdscope.log");
+        append_diagnostic_log(&path, "first startup marker").unwrap();
+        append_diagnostic_log(&path, "second record").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("first startup marker"));
+        assert!(text.contains("second record"));
+        assert_eq!(text.lines().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let explicit = diagnostic_log_path(
+            Some("D:\\logs\\override.log".into()),
+            Some("C:\\Users\\example\\AppData\\Local".into()),
+        );
+        assert_eq!(explicit, PathBuf::from("D:\\logs\\override.log"));
+        let local = diagnostic_log_path(None, Some("C:\\Users\\example\\AppData\\Local".into()));
+        assert_eq!(
+            local,
+            PathBuf::from("C:\\Users\\example\\AppData\\Local")
+                .join("SwdScope")
+                .join("logs")
+                .join("swdscope.log")
+        );
+        let empty_override = diagnostic_log_path(
+            Some("".into()),
+            Some("C:\\Users\\example\\AppData\\Local".into()),
+        );
+        assert!(empty_override.ends_with(Path::new("SwdScope").join("logs").join("swdscope.log")));
+        // Fallback without LocalAppData must still resolve to a concrete file.
+        let fallback = diagnostic_log_path(None, None);
+        assert!(fallback.ends_with(Path::new("SwdScope").join("logs").join("swdscope.log")));
+    }
 }
