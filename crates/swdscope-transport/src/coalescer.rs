@@ -1,6 +1,6 @@
 use swdscope_core::{
     ActiveVar, Endianness, MemoryRegion, Result, SamplePoint, ScalarSpec, SwdScopeError,
-    VariableId, is_safe_sram_region,
+    VariableId, is_safe_read_region, is_safe_sram_region,
 };
 
 /// Describes how to slice a single watched variable out of a coalesced memory chunk.
@@ -105,22 +105,27 @@ pub fn build_read_plan(
 
         // Check if variable is in safe SRAM.
         if !is_safe_sram_region(addr, sz, custom_regions) {
-            // Flush any open SRAM chunk and emit an exact-width, non-coalesced read.
+            // Flush any open SRAM chunk. Non-SRAM variables may only be read at exact
+            // width when they are in explicitly verified read-only Flash/ROM. Peripheral,
+            // PPB and unknown regions are skipped entirely (no read at all), because even
+            // an exact-width read can pop a FIFO or clear status flags.
             flush_sram(&mut open_sram, &mut chunks);
-            chunks.push(PlannedReadChunk {
-                base_addr: addr,
-                byte_len: sz,
-                aligned_32: false,
-                coalesced: false,
-                extractions: vec![ChunkExtraction {
-                    var_id: av.id,
-                    offset_in_chunk: 0,
-                    spec: av.var.value_type,
-                    endian: av.var.endian,
-                    scale: av.var.scale,
-                    offset: av.var.offset,
-                }],
-            });
+            if is_safe_read_region(addr, sz, custom_regions) {
+                chunks.push(PlannedReadChunk {
+                    base_addr: addr,
+                    byte_len: sz,
+                    aligned_32: false,
+                    coalesced: false,
+                    extractions: vec![ChunkExtraction {
+                        var_id: av.id,
+                        offset_in_chunk: 0,
+                        spec: av.var.value_type,
+                        endian: av.var.endian,
+                        scale: av.var.scale,
+                        offset: av.var.offset,
+                    }],
+                });
+            }
             continue;
         }
 
@@ -163,11 +168,20 @@ pub fn extract_samples_from_chunk(
     }
     let mut out = Vec::with_capacity(chunk.extractions.len());
     for ext in &chunk.extractions {
-        let end = ext.offset_in_chunk + ext.spec.byte_size();
-        if end > bytes.len() {
+        let end = ext
+            .offset_in_chunk
+            .checked_add(ext.spec.byte_size())
+            .ok_or_else(|| {
+                SwdScopeError::InvalidValue(format!(
+                    "chunk extraction offset {} + byte width {} overflows usize",
+                    ext.offset_in_chunk,
+                    ext.spec.byte_size()
+                ))
+            })?;
+        if end > chunk.byte_len || end > bytes.len() {
             return Err(SwdScopeError::InvalidBufferLength {
                 expected: end,
-                actual: bytes.len(),
+                actual: chunk.byte_len.min(bytes.len()),
             });
         }
         let raw = ext
@@ -238,23 +252,31 @@ mod tests {
             make_var(2, 0x4000_4408, ScalarSpec::U32),
         ];
         let plan = build_read_plan(&vars, 64, 1024, &[]);
-        assert_eq!(plan.len(), 3, "peripheral registers must NEVER coalesce");
-        for (chunk, expected_len) in plan.iter().zip([2usize, 1, 4]) {
-            assert!(!chunk.coalesced);
-            assert_eq!(chunk.byte_len, expected_len);
-            assert_eq!(chunk.extractions.len(), 1);
-        }
+        assert!(
+            plan.is_empty(),
+            "read-sensitive MMIO must never be read automatically, not even at exact width"
+        );
     }
 
     #[test]
     fn never_coalesces_across_custom_peripheral_island() {
-        let regions = vec![MemoryRegion {
-            name: "MMIO_ISLAND".into(),
-            start: 0x2000_0020,
-            end: 0x2000_0030,
-            kind: MemoryRegionKind::Peripheral,
-            writable: true,
-        }];
+        let regions = vec![
+            // A non-empty map is authoritative, so declare the surrounding SRAM too.
+            MemoryRegion {
+                name: "RAM".into(),
+                start: 0x2000_0000,
+                end: 0x2000_0100,
+                kind: MemoryRegionKind::Sram,
+                writable: true,
+            },
+            MemoryRegion {
+                name: "MMIO_ISLAND".into(),
+                start: 0x2000_0020,
+                end: 0x2000_0030,
+                kind: MemoryRegionKind::Peripheral,
+                writable: true,
+            },
+        ];
         let vars = vec![
             make_var(0, 0x2000_0000, ScalarSpec::U32),
             make_var(1, 0x2000_0040, ScalarSpec::U32),
@@ -262,6 +284,24 @@ mod tests {
         // Even though gap (0x3C = 60 <= 64) would normally merge, the MMIO island sits between them!
         let plan = build_read_plan(&vars, 64, 1024, &regions);
         assert_eq!(plan.len(), 2, "must not bridge across peripheral region");
+    }
+
+    #[test]
+    fn read_only_flash_is_read_exactly_without_coalescing() {
+        let regions = vec![MemoryRegion {
+            name: "APP_FLASH".into(),
+            start: 0x0800_0000,
+            end: 0x0808_0000,
+            kind: MemoryRegionKind::Flash,
+            writable: false,
+        }];
+        let vars = vec![
+            make_var(0, 0x0800_0100, ScalarSpec::U32),
+            make_var(1, 0x0800_0104, ScalarSpec::U32),
+        ];
+        let plan = build_read_plan(&vars, 64, 1024, &regions);
+        assert_eq!(plan.len(), 2);
+        assert!(plan.iter().all(|c| !c.coalesced && !c.aligned_32));
     }
 
     #[test]
@@ -283,5 +323,59 @@ mod tests {
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].byte_len, 4);
         assert_eq!(plan[0].extractions.len(), 2);
+    }
+
+    fn one_extraction_chunk(offset_in_chunk: usize, byte_len: usize) -> PlannedReadChunk {
+        PlannedReadChunk {
+            base_addr: 0x2000_0000,
+            byte_len,
+            aligned_32: false,
+            coalesced: false,
+            extractions: vec![ChunkExtraction {
+                var_id: VariableId(1),
+                offset_in_chunk,
+                spec: ScalarSpec::U32,
+                endian: Endianness::Little,
+                scale: 1.0,
+                offset: 0.0,
+            }],
+        }
+    }
+
+    #[test]
+    fn extraction_rejects_offset_plus_width_overflow_without_panicking() {
+        let chunk = one_extraction_chunk(usize::MAX, 4);
+        let error = extract_samples_from_chunk(&chunk, &[0u8; 4]).unwrap_err();
+        assert!(
+            matches!(&error, SwdScopeError::InvalidValue(message) if message.contains("overflows usize")),
+            "{error}"
+        );
+        let chunk = one_extraction_chunk(usize::MAX - 1, usize::MAX);
+        assert!(extract_samples_from_chunk(&chunk, &[0u8; 32]).is_err());
+    }
+
+    #[test]
+    fn extraction_honors_declared_chunk_boundary_even_when_slice_is_longer() {
+        // offset 2 + width 4 = 6, but the chunk only declares four readable bytes. A
+        // caller handing us a larger backing slice must not make the extra bytes readable.
+        let chunk = one_extraction_chunk(2, 4);
+        let error = extract_samples_from_chunk(&chunk, &[0u8; 16]).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SwdScopeError::InvalidBufferLength {
+                    expected: 6,
+                    actual: 4
+                }
+            ),
+            "{error}"
+        );
+        let ok_chunk = one_extraction_chunk(0, 4);
+        assert_eq!(
+            extract_samples_from_chunk(&ok_chunk, &[1, 0, 0, 0])
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
