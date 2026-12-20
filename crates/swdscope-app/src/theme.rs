@@ -1,4 +1,4 @@
-use egui::{Color32, CornerRadius, Stroke, Visuals};
+use egui::{Color32, CornerRadius, Stroke, Theme, ThemePreference, Visuals};
 
 /// Curated high-contrast oscilloscope trace colors for dark industrial UI.
 pub const TRACE_PALETTE: [[u8; 3]; 8] = [
@@ -37,5 +37,28 @@ pub fn apply_industrial_dark_theme(ctx: &egui::Context) {
     visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
     visuals.widgets.active.bg_fill = Color32::from_rgb(46, 68, 96);
     visuals.widgets.active.corner_radius = CornerRadius::same(4);
-    ctx.set_visuals(visuals);
+    // Pin the theme instead of mutating only whichever style happens to be active at
+    // startup. With ThemePreference::System, the OS can switch from the fallback dark
+    // style to the default light style a few frames later and silently discard our custom
+    // visuals. Applying the same industrial visuals to both style slots also keeps the
+    // window consistent across all eframe/winit startup timings.
+    ctx.set_theme(ThemePreference::Dark);
+    ctx.set_visuals_of(Theme::Dark, visuals.clone());
+    ctx.set_visuals_of(Theme::Light, visuals);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_is_pinned_dark_regardless_of_system_theme_timing() {
+        let ctx = egui::Context::default();
+        ctx.set_theme(ThemePreference::System);
+        apply_industrial_dark_theme(&ctx);
+        assert_eq!(ctx.theme(), Theme::Dark);
+        let expected = Color32::from_rgb(18, 24, 33);
+        assert_eq!(ctx.style_of(Theme::Dark).visuals.panel_fill, expected);
+        assert_eq!(ctx.style_of(Theme::Light).visuals.panel_fill, expected);
+    }
 }
