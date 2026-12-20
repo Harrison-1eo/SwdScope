@@ -12,8 +12,27 @@ pub struct ActiveVar {
 /// High-priority write command sent from UI / MCP to the I/O worker thread.
 #[derive(Debug, Clone)]
 pub struct WriteCommand {
+    /// The watched-variable identity that authorized this write. The I/O worker
+    /// checks it against the current watched set before touching target memory,
+    /// so queued writes cannot survive an ELF reload or channel removal.
+    pub var_id: VariableId,
     pub var: WatchVariable,
     pub value: ScalarValue,
+    /// Optional project/UI tuning envelope in engineering units. Both the worker and
+    /// transport reject writes outside this range even if the scalar type could hold them.
+    /// `None` is reserved for trusted programmatic callers such as MCP tools.
+    pub allowed_range: Option<(f64, f64)>,
+}
+
+/// Completion receipt for a queued live-tuning write.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WriteFeedback {
+    pub var_id: VariableId,
+    pub canonical_path: String,
+    pub ok: bool,
+    /// Engineering value that was actually encoded after strict range/type checks.
+    pub applied_value: Option<f64>,
+    pub message: String,
 }
 
 /// Control commands sent from UI / coordinator thread to the I/O worker thread.
@@ -23,6 +42,19 @@ pub enum ControlCmd {
     SetWatchedVars(Vec<ActiveVar>),
     /// Update target memory safety regions (e.g. after ELF reload or project config load).
     SetMemoryRegions(Vec<crate::MemoryRegion>),
+    /// Atomically replace the watched set and memory map, optionally updating RTT.
+    /// Hot reload must use this instead of separate SetWatchedVars/SetMemoryRegions
+    /// commands so a worker can never accept a queued write against a mixed snapshot
+    /// of the old variable identities and the new layout.
+    SetSessionSnapshot {
+        watched_vars: Vec<ActiveVar>,
+        memory_regions: Vec<crate::MemoryRegion>,
+        /// `None` leaves RTT unchanged; `Some(address)` updates it in the same
+        /// snapshot before any queued write or read can run.
+        rtt_address: Option<Option<u64>>,
+    },
+    /// Update the `_SEGGER_RTT` control-block address after an ELF hot reload.
+    SetRttAddress(Option<u64>),
     /// Immediately schedule a Live Tuning memory write before the next read cycle.
     Write(WriteCommand),
     /// Adjust target polling frequency in Hz (best-effort).
@@ -107,6 +139,9 @@ pub struct TraceEvent {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TransportStats {
     pub connected: bool,
+    /// True while a lost probe/target session is being retried in the background.
+    #[serde(default)]
+    pub reconnecting: bool,
     pub paused: bool,
     pub probe_name: String,
     pub target_name: String,
