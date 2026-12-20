@@ -3758,6 +3758,18 @@ mod tests {
             thread::sleep(Duration::from_millis(4));
             if handle.stats_snapshot().paused {
                 observed_final_paused_rounds += 1;
+                // `paused` is published asynchronously and can still be true after
+                // the racing Resume thread already reopened the submission gate.
+                // Close that gate explicitly before asserting submission-time
+                // receipts; otherwise a slow worker turns these writes into
+                // ordinary queued writes and this stress test becomes scheduler
+                // dependent.
+                handle.send_cmd(ControlCmd::Pause);
+                wait_for(
+                    || handle.stats_snapshot().paused,
+                    Duration::from_secs(1),
+                    "explicit pause acknowledgement before paused-write assertions",
+                );
                 let _ = handle.take_write_feedback();
                 let attempts_before = writes.lock().len();
                 let confirmed_before = handle.stats_snapshot().write_count;
