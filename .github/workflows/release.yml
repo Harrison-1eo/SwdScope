@@ -1,0 +1,215 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  # Dry-run the complete verification, cross-platform build and packaging
+  # pipeline on any branch without creating a GitHub release.
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Also publish a GitHub Release from this dispatched run"
+        required: false
+        default: false
+        type: boolean
+      release_tag:
+        description: "Existing or new tag to publish when publish=true (must be v<Cargo version>, e.g. v0.2.0)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify release source
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, pinned 2026-12-18
+        with:
+          toolchain: 1.96.0
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev pkg-config libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev clang lld
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Resolve workspace version and verify release tag
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); print(next(p["version"] for p in m["packages"] if p["name"] == "swdscope"))')"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "${GITHUB_REF_NAME#v}" != "$VERSION" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match workspace package version ${VERSION} (expected tag v${VERSION})"
+            exit 1
+          fi
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Verify all workspace crates can be packaged
+        run: cargo package --workspace --locked --no-verify
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-audit@0.23.0
+      - name: Audit locked dependencies against RustSec advisories
+        run: cargo audit
+      - name: Verify third-party notices are up to date
+        run: python3 scripts/generate_third_party_notices.py --check
+      - name: Verify single-source legal files and reject per-crate duplicates
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          duplicates=(crates/*/LICEN* crates/*/COPYING* crates/*/NOTICE* crates/*/THIRD_PARTY* crates/*/SOURCE-OFFER*)
+          if [ "${#duplicates[@]}" -ne 0 ]; then
+            echo "::error::duplicate per-crate license/notice entries: ${duplicates[*]}"
+            exit 1
+          fi
+          for required in LICENSE-APACHE LICENSE-MIT LICENSES/MPL-2.0.txt LICENSES/SOURCE-OFFER.md THIRD_PARTY_NOTICES.md; do
+            test -s "$required"
+          done
+      - name: Headless benchmark smoke test
+        run: cargo run --release --locked --bin swdscope -- --headless-bench
+
+  build:
+    name: Package ${{ matrix.target }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: swdscope-v${{ needs.verify.outputs.version }}-x86_64-unknown-linux-gnu.tar.gz
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            archive: swdscope-v${{ needs.verify.outputs.version }}-x86_64-pc-windows-msvc.zip
+          - os: macos-15
+            target: aarch64-apple-darwin
+            archive: swdscope-v${{ needs.verify.outputs.version }}-aarch64-apple-darwin.tar.gz
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, pinned 2026-12-18
+        with:
+          toolchain: 1.96.0
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev pkg-config libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev clang lld
+      - name: Build and package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${{ matrix.target }}" --bin swdscope
+          rm -rf dist/package
+          mkdir -p dist/package
+          cp "target/${{ matrix.target }}/release/swdscope" dist/package/
+          cp README.md README.zh-CN.md CHANGELOG.md THIRD_PARTY_NOTICES.md LICENSE-APACHE LICENSE-MIT dist/package/
+          cp -R target-sdk examples docs LICENSES dist/package/
+          test -s dist/package/THIRD_PARTY_NOTICES.md
+          test "$(dist/package/swdscope --version)" = "swdscope ${{ needs.verify.outputs.version }}"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            ldd dist/package/swdscope > dist/ldd.txt
+            if grep -q "not found" dist/ldd.txt; then cat dist/ldd.txt; exit 1; fi
+          fi
+          tar -czf "dist/${{ matrix.archive }}" -C dist/package .
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${{ matrix.archive }}" > "${{ matrix.archive }}.sha256")
+            (cd dist && sha256sum -c "${{ matrix.archive }}.sha256")
+          else
+            (cd dist && shasum -a 256 "${{ matrix.archive }}" > "${{ matrix.archive }}.sha256")
+            (cd dist && shasum -a 256 -c "${{ matrix.archive }}.sha256")
+          fi
+      - name: Build and package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked --target "${{ matrix.target }}" --bin swdscope
+          Remove-Item -Recurse -Force dist -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force dist\package | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\swdscope.exe" dist\package\
+          Copy-Item README.md,README.zh-CN.md,CHANGELOG.md,THIRD_PARTY_NOTICES.md,LICENSE-APACHE,LICENSE-MIT dist\package\
+          Copy-Item -Recurse target-sdk,examples,docs,LICENSES dist\package\
+          if (-not (Test-Path "dist\package\THIRD_PARTY_NOTICES.md" -PathType Leaf)) { throw "THIRD_PARTY_NOTICES.md missing from package" }
+          $expectedVersion = "swdscope ${{ needs.verify.outputs.version }}"
+          $actualVersion = (& "dist\package\swdscope.exe" --version | Out-String).Trim()
+          if ($actualVersion -ne $expectedVersion) { throw "Version mismatch: expected '$expectedVersion', got '$actualVersion'" }
+          Compress-Archive -Path dist\package\* -DestinationPath "dist\${{ matrix.archive }}"
+          $hash = (Get-FileHash "dist\${{ matrix.archive }}" -Algorithm SHA256).Hash.ToLower()
+          "$hash  ${{ matrix.archive }}" | Set-Content "dist\${{ matrix.archive }}.sha256"
+          # Verify the checksum file that was just written, not a second hash of
+          # the same archive: read its first field back and compare it with the
+          # archive's freshly computed digest.
+          $recorded = ((Get-Content "dist\${{ matrix.archive }}.sha256" -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+          $archiveHash = (Get-FileHash "dist\${{ matrix.archive }}" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($recorded -ne $archiveHash) { throw "SHA-256 checksum file mismatch for ${{ matrix.archive }}: recorded '$recorded', archive '$archiveHash'" }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.archive }}
+          if-no-files-found: error
+          path: |
+            dist/${{ matrix.archive }}
+            dist/${{ matrix.archive }}.sha256
+
+  publish:
+    needs: [verify, build]
+    if: github.event_name == 'push' || inputs.publish == true
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Validate manual release tag
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$RELEASE_TAG" != "v$VERSION" ]; then
+            echo "::error::workflow_dispatch publish requires release_tag=v${VERSION}, got '${RELEASE_TAG}'"
+            exit 1
+          fi
+          # softprops/action-gh-release cannot move an existing tag. Releasing
+          # artifacts built from this commit under an older tag would associate
+          # binaries with the wrong source revision, so verify the remote tag
+          # dereferences to the exact checked-out commit before publishing.
+          tag_refs="$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}.git" \
+            "refs/tags/${RELEASE_TAG}" "refs/tags/${RELEASE_TAG}^{}")"
+          if [ -n "${tag_refs}" ]; then
+            peeled="$(awk 'substr($2, length($2) - 2) == "^{}" {print $1}' <<<"${tag_refs}")"
+            direct="$(awk 'substr($2, length($2) - 2) != "^{}" {print $1}' <<<"${tag_refs}")"
+            tag_commit="${peeled:-${direct}}"
+            if [ "${tag_commit}" != "${GITHUB_SHA}" ]; then
+              echo "::error::release tag ${RELEASE_TAG} already exists at ${tag_commit}, not at this run's commit ${GITHUB_SHA}; refusing to publish artifacts under the wrong tag"
+              exit 1
+            fi
+            echo "Existing release tag ${RELEASE_TAG} already points at ${GITHUB_SHA}"
+          else
+            echo "Release tag ${RELEASE_TAG} does not exist yet; it will be created at ${GITHUB_SHA}"
+          fi
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: dist/*
