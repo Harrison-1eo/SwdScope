@@ -1,0 +1,1 @@
+LICENSE.md is the upstream repository licensing notice (it links to the MIT text rather than reproducing it). LICENSE-MIT is the full standard MIT text with attribution taken from Cargo package authors or, for generated objc2 subcrates, the repository author Mads Marquart. Legal review should confirm attribution before commercial redistribution.
