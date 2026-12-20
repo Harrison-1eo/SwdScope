@@ -2,8 +2,13 @@
 name = "swdscope-trace"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Perfetto pftrace encoding and local trace HTTP bridge for SwdScope"
+readme = "README.md"
 
 [dependencies]
 swdscope-core.workspace = true
 prost.workspace = true
+getrandom = "0.3.4"

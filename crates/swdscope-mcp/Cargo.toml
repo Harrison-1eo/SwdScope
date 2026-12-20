@@ -2,7 +2,11 @@
 name = "swdscope-mcp"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "MCP stdio server for AI-assisted embedded waveform capture and live RAM tuning in SwdScope"
+readme = "README.md"
 
 [dependencies]
 swdscope-core.workspace = true
@@ -14,3 +18,6 @@ swdscope-trace.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

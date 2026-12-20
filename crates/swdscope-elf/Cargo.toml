@@ -2,12 +2,19 @@
 name = "swdscope-elf"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Bounded ELF/DWARF symbol parser and debounced firmware hot-reloader for SwdScope"
+readme = "README.md"
 
 [dependencies]
 swdscope-core.workspace = true
 object.workspace = true
 gimli.workspace = true
+flate2 = "1.1"
+ruzstd = "0.9.1"
 notify.workspace = true
 crossbeam-channel.workspace = true
 

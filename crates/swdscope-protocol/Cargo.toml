@@ -2,7 +2,11 @@
 name = "swdscope-protocol"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Text, declarative binary-frame, and C SDK wire protocol decoders for SwdScope"
+readme = "README.md"
 
 [dependencies]
 swdscope-core.workspace = true

@@ -12,28 +12,31 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
+rust-version = "1.96"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Harrison-1eo/SwdScope"
+homepage = "https://github.com/Harrison-1eo/SwdScope"
+readme = "README.md"
 description = "Open-source Rust non-intrusive SWD live variable oscilloscope, binary protocol visualizer, and Perfetto RTOS trace workbench"
 
 [workspace.dependencies]
 # Internal workspace crates
-swdscope-core = { path = "crates/swdscope-core" }
-swdscope-elf = { path = "crates/swdscope-elf" }
-swdscope-transport = { path = "crates/swdscope-transport" }
-swdscope-protocol = { path = "crates/swdscope-protocol" }
-swdscope-timeseries = { path = "crates/swdscope-timeseries" }
-swdscope-trace = { path = "crates/swdscope-trace" }
-swdscope-mcp = { path = "crates/swdscope-mcp" }
+swdscope-core = { version = "0.2.0", path = "crates/swdscope-core" }
+swdscope-elf = { version = "0.2.0", path = "crates/swdscope-elf" }
+swdscope-transport = { version = "0.2.0", path = "crates/swdscope-transport" }
+swdscope-protocol = { version = "0.2.0", path = "crates/swdscope-protocol" }
+swdscope-timeseries = { version = "0.2.0", path = "crates/swdscope-timeseries" }
+swdscope-trace = { version = "0.2.0", path = "crates/swdscope-trace" }
+swdscope-mcp = { version = "0.2.0", path = "crates/swdscope-mcp" }
 
 # Hardware debugging & serial
 probe-rs = "0.32"
 serialport = "4.7"
 
 # ELF & DWARF zero-copy symbol parsing
-object = { version = "0.36", default-features = false, features = ["read_core", "elf", "std", "compression"] }
+object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std", "compression"] }
 gimli = { version = "0.31", default-features = false, features = ["read", "std"] }
 notify = "8.0"
 
@@ -50,7 +53,8 @@ parking_lot = "0.12"
 rustfft = "6.2"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
-serde_yaml = "0.9"
+serde_yaml = { package = "yaml_serde", version = "0.10.7" }
+libyaml-rs = "0.3"
 prost = "0.13"
 anyhow = "1.0"
 thiserror = "2.0"

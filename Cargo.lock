@@ -3062,22 +3062,22 @@ dependencies = [
 
 [[package]]
 name = "object"
-version = "0.36.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62948e14d923ea95ea2c7c86c71013138b66525b86bdc08d2dcc262bdb497b87"
-dependencies = [
- "flate2",
- "memchr",
- "ruzstd",
-]
-
-[[package]]
-name = "object"
 version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e5a6c098c7a3b6547378093f5cc30bc54fd361ce711e05293a5cc589562739b"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "object"
+version = "0.41.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61d294bc254b94d6535104c15fed6c315463ff2fd097f2c8ee4786c70431001b"
+dependencies = [
+ "flate2",
+ "memchr",
+ "ruzstd",
 ]
 
 [[package]]
@@ -3806,9 +3806,9 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "ruzstd"
-version = "0.7.3"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fad02996bfc73da3e301efe90b1837be9ed8f4a462b6ed410aa35d00381de89f"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 dependencies = [
  "twox-hash",
 ]
@@ -3947,19 +3947,6 @@ dependencies = [
  "serde_core",
  "serde_json",
  "time",
-]
-
-[[package]]
-name = "serde_yaml"
-version = "0.9.34+deprecated"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
-dependencies = [
- "indexmap",
- "itoa",
- "ryu",
- "serde",
- "unsafe-libyaml",
 ]
 
 [[package]]
@@ -4183,7 +4170,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "swdscope"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4196,7 +4183,6 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
- "serde_yaml",
  "swdscope-core",
  "swdscope-elf",
  "swdscope-mcp",
@@ -4206,35 +4192,40 @@ dependencies = [
  "swdscope-transport",
  "tracing",
  "tracing-subscriber",
+ "yaml_serde",
 ]
 
 [[package]]
 name = "swdscope-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "libyaml-rs",
  "serde",
  "serde_json",
- "serde_yaml",
  "thiserror 2.0.21",
+ "yaml_serde",
 ]
 
 [[package]]
 name = "swdscope-elf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
+ "flate2",
  "gimli",
  "notify",
- "object 0.36.7",
+ "object 0.41.1",
+ "ruzstd",
  "swdscope-core",
  "tempfile",
 ]
 
 [[package]]
 name = "swdscope-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
+ "libc",
  "serde",
  "serde_json",
  "swdscope-core",
@@ -4247,16 +4238,16 @@ dependencies = [
 
 [[package]]
 name = "swdscope-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
- "serde_yaml",
  "swdscope-core",
+ "yaml_serde",
 ]
 
 [[package]]
 name = "swdscope-timeseries"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustfft",
  "serde",
@@ -4265,18 +4256,20 @@ dependencies = [
 
 [[package]]
 name = "swdscope-trace"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "getrandom 0.3.4",
  "prost",
  "swdscope-core",
 ]
 
 [[package]]
 name = "swdscope-transport"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
+ "libc",
  "parking_lot",
  "probe-rs",
  "serde",
@@ -4608,13 +4601,9 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "twox-hash"
-version = "1.6.3"
+version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97fee6b57c6a41524a810daee9286c02d7752c4253064d0b05472833a438f675"
-dependencies = [
- "cfg-if",
- "static_assertions",
-]
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "type-map"
@@ -4692,12 +4681,6 @@ name = "unicode-width"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
-
-[[package]]
-name = "unsafe-libyaml"
-version = "0.2.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "unty"

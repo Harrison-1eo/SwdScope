@@ -2,7 +2,11 @@
 name = "swdscope-timeseries"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Bounded time-series storage, triggering, FFT, statistics, and downsampling for SwdScope"
+readme = "README.md"
 
 [dependencies]
 swdscope-core.workspace = true
