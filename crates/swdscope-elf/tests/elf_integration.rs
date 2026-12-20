@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use swdscope_core::{Endianness, ScalarSpec, ScalarValue};
+use swdscope_core::{Endianness, MemoryRegionKind, ScalarSpec, ScalarValue, SymbolTable};
 use swdscope_elf::{
     ElfHotReloader, ElfReloadEvent, parse_elf_bytes, parse_elf_file, validate_elf_bytes,
 };
@@ -34,6 +34,22 @@ fn parses_arm_cortex_m_foc_firmware_elf() {
     let path = example_elf_path();
     let table = parse_elf_file(&path).expect("failed to parse foc_motor.elf");
     assert_eq!(table.endian, Endianness::Little);
+
+    // 0. Standard Cortex-M section classification is preserved for 32-bit ARM ELFs.
+    let text_region = table
+        .memory_regions
+        .iter()
+        .find(|region| region.name == ".text")
+        .expect("missing .text memory region");
+    assert_eq!(text_region.kind, MemoryRegionKind::Flash);
+    assert!(!text_region.writable);
+    let data_region = table
+        .memory_regions
+        .iter()
+        .find(|region| region.name == ".data")
+        .expect("missing .data memory region");
+    assert_eq!(data_region.kind, MemoryRegionKind::Sram);
+    assert!(data_region.writable);
 
     // 1. Nested struct + array of structs + volatile float
     let iq = table
@@ -162,8 +178,19 @@ fn elf_hot_reloader_debounces_and_remaps_symbols() {
     let reloader = ElfHotReloader::watch(elf_dst.clone(), Duration::from_millis(80))
         .expect("watcher failed to start");
 
+    // Every new watcher emits an initial snapshot so Auto-Reload toggling and the
+    // parse-to-subscribe window cannot leave a stale symbol table behind.
+    let initial = reloader
+        .receiver()
+        .recv_timeout(Duration::from_secs(3))
+        .expect("did not receive initial ELF snapshot");
+    assert!(
+        matches!(initial, ElfReloadEvent::Reloaded { .. }),
+        "unexpected initial reload error"
+    );
+
     // Simulate linker rewrite after brief pause
-    std::thread::sleep(Duration::from_millis(120));
+    std::thread::sleep(Duration::from_millis(50));
     std::fs::write(&elf_dst, &elf_bytes).unwrap();
 
     let ev = reloader
@@ -183,6 +210,154 @@ fn elf_hot_reloader_debounces_and_remaps_symbols() {
         }
         ElfReloadEvent::Error(err) => panic!("unexpected reload error: {err}"),
     }
+}
+
+#[test]
+fn symbol_address_resolves_nested_struct_and_array_nodes_from_example_elf() {
+    let table = parse_elf_file(&example_elf_path()).expect("failed to parse foc_motor.elf");
+    let base = table
+        .resolve_path("g_motor_ctrl.foc[0].i_q")
+        .expect("missing i_q")
+        .address;
+    let rx0 = table
+        .resolve_path("g_motor_ctrl.rx_buf[0]")
+        .expect("missing rx_buf[0]")
+        .address;
+    assert_eq!(table.symbol_address("g_motor_ctrl"), Some(base));
+    assert_eq!(table.symbol_address("g_motor_ctrl.foc"), Some(base));
+    assert_eq!(table.symbol_address("g_motor_ctrl.foc[0]"), Some(base));
+    assert_eq!(table.symbol_address("g_motor_ctrl.foc[0].i_q"), Some(base));
+    assert_eq!(table.symbol_address("g_motor_ctrl.rx_buf"), Some(rx0));
+    assert_eq!(
+        table.symbol_address("g_motor_ctrl.rx_buf[3999]"),
+        Some(rx0 + 3999)
+    );
+    assert_eq!(
+        table.resolve_node_address("g_motor_ctrl.foc[1]"),
+        Some(base + 28)
+    );
+    assert_eq!(table.symbol_address("g_motor_ctrl.no_such_member"), None);
+}
+
+fn mutated_example_elf_bytes() -> Vec<u8> {
+    let mut bytes = std::fs::read(example_elf_path()).unwrap();
+    let needle = b"g_max_current_limit";
+    let replacement = b"g_max_current_limiX";
+    let pos = bytes
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .expect("example ELF should contain the const symbol name");
+    bytes[pos..pos + needle.len()].copy_from_slice(replacement);
+    bytes
+}
+
+fn table_has_root(table: &SymbolTable, name: &str) -> bool {
+    table.roots.iter().any(|root| root.name == name)
+}
+
+#[test]
+fn elf_hot_reloader_initial_snapshot_and_immediate_rewrite_use_latest_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let elf_dst = dir.path().join("firmware.elf");
+    std::fs::write(&elf_dst, std::fs::read(example_elf_path()).unwrap()).unwrap();
+    let reloader = ElfHotReloader::watch(elf_dst.clone(), Duration::from_millis(60)).unwrap();
+    let initial = reloader
+        .receiver()
+        .recv_timeout(Duration::from_secs(3))
+        .expect("missing initial reload");
+    match initial {
+        ElfReloadEvent::Reloaded { table, .. } => {
+            assert!(table_has_root(&table, "g_max_current_limit"));
+        }
+        ElfReloadEvent::Error(err) => panic!("initial snapshot failed: {err}"),
+    }
+
+    // Rewrite immediately after subscription; either the initial parse or the queued
+    // filesystem event must deliver the new table promptly.
+    std::fs::write(&elf_dst, mutated_example_elf_bytes()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut saw_new = false;
+    while std::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match reloader.receiver().recv_timeout(remaining) {
+            Ok(ElfReloadEvent::Reloaded { table, .. }) => {
+                if table_has_root(&table, "g_max_current_limiX") {
+                    saw_new = true;
+                    break;
+                }
+            }
+            Ok(ElfReloadEvent::Error(_)) => continue,
+            Err(_) => break,
+        }
+    }
+    assert!(saw_new, "immediate post-subscribe rewrite was not observed");
+}
+
+#[cfg(unix)]
+fn make_file_symlink(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn make_file_symlink(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_file(target, link)
+}
+
+#[test]
+fn elf_hot_reloader_follows_symlink_retargeting_when_os_allows_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let target1 = dir.path().join("target1.elf");
+    let target2 = dir.path().join("target2.elf");
+    let link = dir.path().join("firmware.elf");
+    std::fs::write(&target1, std::fs::read(example_elf_path()).unwrap()).unwrap();
+    std::fs::write(&target2, mutated_example_elf_bytes()).unwrap();
+    if make_file_symlink(&target1, &link).is_err() {
+        // Windows without symlink privilege: skip rather than fail the suite.
+        return;
+    }
+    let reloader = ElfHotReloader::watch(link.clone(), Duration::from_millis(60)).unwrap();
+    let initial = reloader
+        .receiver()
+        .recv_timeout(Duration::from_secs(3))
+        .expect("missing initial reload for symlink");
+    match initial {
+        ElfReloadEvent::Reloaded { table, .. } => {
+            assert!(table_has_root(&table, "g_max_current_limit"));
+        }
+        ElfReloadEvent::Error(err) => panic!("symlink initial reload failed: {err}"),
+    }
+
+    #[cfg(unix)]
+    {
+        let next_link = dir.path().join("firmware.next");
+        make_file_symlink(&target2, &next_link).unwrap();
+        std::fs::rename(&next_link, &link).unwrap(); // atomic symlink retarget
+    }
+    #[cfg(windows)]
+    {
+        std::fs::remove_file(&link).unwrap();
+        make_file_symlink(&target2, &link).unwrap();
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut saw_retarget = false;
+    while std::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match reloader.receiver().recv_timeout(remaining) {
+            Ok(ElfReloadEvent::Reloaded { table, .. }) => {
+                if table_has_root(&table, "g_max_current_limiX") {
+                    saw_retarget = true;
+                    break;
+                }
+            }
+            Ok(ElfReloadEvent::Error(_)) => continue,
+            Err(_) => break,
+        }
+    }
+    assert!(
+        saw_retarget,
+        "symlink retarget did not reload the new target"
+    );
 }
 
 #[test]
