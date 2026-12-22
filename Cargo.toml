@@ -45,7 +45,7 @@ egui = "0.38"
 eframe = { version = "0.38", features = ["persistence", "wgpu"] }
 egui_plot = "0.39"
 egui_tiles = { version = "0.19", features = ["serde"] }
-rfd = "0.15"
+rfd = "0.18"
 
 # Concurrency, math, serialization, CLI
 crossbeam-channel = "0.5"
