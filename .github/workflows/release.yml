@@ -59,7 +59,7 @@ jobs:
       - name: Verify all workspace crates can be packaged
         run: cargo package --workspace --locked --no-verify
       - name: Install cargo-audit
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-audit@0.23.0
       - name: Audit locked dependencies against RustSec advisories
