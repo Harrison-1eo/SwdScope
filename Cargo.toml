@@ -37,7 +37,7 @@ serialport = "4.7"
 
 # ELF & DWARF zero-copy symbol parsing
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std", "compression"] }
-gimli = { version = "0.31", default-features = false, features = ["read", "std"] }
+gimli = { version = "0.34", default-features = false, features = ["read", "std"] }
 notify = "8.0"
 
 # GUI & plotting
