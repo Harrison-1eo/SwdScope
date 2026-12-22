@@ -24,8 +24,8 @@ All notable changes are documented here. This project follows semantic versionin
   duplicated per-crate `LICENSE-*`, `THIRD_PARTY_NOTICES.md` and `LICENSES/`
   files were removed, and the generator now fails if a crate reintroduces them.
 - CI now has read-only default permissions, a weekly advisory schedule and
-  Dependabot configuration; SECURITY.md and SUPPORT.md document disclosure and
-  the unsigned-artifact/hardware verification limits.
+  Dependabot configuration; the README and release notes document the
+  unsigned-artifact and hardware-verification limits.
 - The one-click Perfetto HTTP bridge now requires a random 256-bit per-session
   capability token in `trace_url()`/`perfetto_ui_url()` (missing, invalid and
   duplicate tokens receive 401 without trace bytes); capacity failures include
