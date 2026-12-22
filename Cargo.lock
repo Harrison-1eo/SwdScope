@@ -4258,7 +4258,7 @@ dependencies = [
 name = "swdscope-trace"
 version = "0.2.0"
 dependencies = [
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "prost",
  "swdscope-core",
 ]

@@ -11,4 +11,4 @@ readme = "README.md"
 [dependencies]
 swdscope-core.workspace = true
 prost.workspace = true
-getrandom = "0.3.4"
+getrandom = "0.4.4"
