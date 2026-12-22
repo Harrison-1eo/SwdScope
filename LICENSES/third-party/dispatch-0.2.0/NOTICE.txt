@@ -1,1 +1,0 @@
-dispatch 0.2.0: the published crate and upstream repository omit a LICENSE file. Cargo package metadata declares MIT (OR Apache-2.0 for basic-udev) and names Steven Sheldon as author. This MIT text uses that author attribution; verify with upstream before redistribution.

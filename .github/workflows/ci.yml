@@ -171,21 +171,8 @@ jobs:
         run: cargo build --release --locked --bin swdscope
       - name: Verify all workspace crates can be packaged
         run: cargo package --workspace --locked --no-verify
-      - name: Verify third-party notices are up to date
-        run: python3 scripts/generate_third_party_notices.py --check
-      - name: Verify single-source legal files and reject per-crate duplicates
-        shell: bash
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          duplicates=(crates/*/LICEN* crates/*/COPYING* crates/*/NOTICE* crates/*/THIRD_PARTY* crates/*/SOURCE-OFFER*)
-          if [ "${#duplicates[@]}" -ne 0 ]; then
-            echo "::error::duplicate per-crate license/notice entries: ${duplicates[*]}"
-            exit 1
-          fi
-          for required in LICENSE-APACHE LICENSE-MIT LICENSES/MPL-2.0.txt LICENSES/SOURCE-OFFER.md THIRD_PARTY_NOTICES.md; do
-            test -s "$required"
-          done
+      - name: Verify third-party notices and single-source legal layout
+        run: python3 scripts/check_third_party_notices.py
       - name: Assemble archive and verify contents/checksum
         shell: bash
         run: |

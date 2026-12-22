@@ -1,1 +1,0 @@
-basic-udev 0.1.3: the published crate and upstream repository omit a LICENSE file. Cargo package metadata declares MIT (OR Apache-2.0 for basic-udev) and names Sean Cross as author. This MIT text uses that author attribution; verify with upstream before redistribution.

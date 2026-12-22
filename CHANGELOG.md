@@ -15,14 +15,16 @@ All notable changes are documented here. This project follows semantic versionin
 - Fix SDK timer wrap epochs for both sequenced samples and trace-only streams,
   delay idle CRC retries until reset markers are consumed, and reset SDK UI
   counters on protocol switches.
-- Replace placeholder third-party license fallbacks with vendored upstream
-  files/provenance under `LICENSES/`, use the verbatim Apache-2.0 text, include
-  complete MPL-2.0 plus source availability in the release archives, and regenerate
-  `THIRD_PARTY_NOTICES.md` (now 309 distinct texts; regenerated SHA-256
-  `f5ef621d10341fe89913e1ab2bc9fa10a8d13e95313a6e36816afcfd4ba976f2`).
-  Legal texts and notices have one canonical source at the repository root;
-  duplicated per-crate `LICENSE-*`, `THIRD_PARTY_NOTICES.md` and `LICENSES/`
-  files were removed, and the generator now fails if a crate reintroduces them.
+- Replace the exhaustive third-party notice dump with one compact
+  `THIRD_PARTY_NOTICES.md`: the package table retains every locked crate, each
+  common license text appears once, and package copyright/notice material is
+  kept as deduplicated attribution records. Remove the duplicate
+  `LICENSES/third-party/` vendored tree. Keep the project MIT/Apache licenses,
+  `LICENSES/MPL-2.0.txt`, `LICENSES/SOURCE-OFFER.md`, and the compact notice as
+  the only legal files. Replace the generator with
+  `scripts/check_third_party_notices.py`, which verifies the locked package
+  table, SPDX license coverage, attribution references and single-source
+  layout.
 - CI now has read-only default permissions, a weekly advisory schedule and
   Dependabot configuration; the README and release notes document the
   unsigned-artifact and hardware-verification limits.
@@ -52,12 +54,6 @@ All notable changes are documented here. This project follows semantic versionin
   ring-evicted count and the limits of that count. The wrapped toolbar remains
   reachable at supported UI scales, and the completion toast also reports ring
   evictions.
-- The notice generator writes and verifies only the root
-  `THIRD_PARTY_NOTICES.md`, validates the canonical `LICENSE-APACHE`,
-  `LICENSE-MIT`, `LICENSES/MPL-2.0.txt` and `LICENSES/SOURCE-OFFER.md`, and
-  rejects duplicate crate-level copies. Crate manifests retain the canonical
-  SPDX identifier `MIT OR Apache-2.0`; source archives and standalone release
-  archives carry the root legal texts and notices once.
 - CI compiles and runs the single-header Target SDK as C++17 consumers with
   strict warnings on Unix `c++` and MSVC, in addition to the existing C99/C11
   checks; the header passes a local MinGW g++17 `-Wall -Wextra -Werror
@@ -389,9 +385,9 @@ All notable changes are documented here. This project follows semantic versionin
   Manual publishing now refuses an existing tag that does not dereference to
   the exact commit being released instead of attaching new binaries to an old
   tag. Linux archive checks assert `ldd` resolves every linked library.
-- **License and runtime documentation:** added a deterministic
-  `scripts/generate_third_party_notices.py` generator and checked-in
-  `THIRD_PARTY_NOTICES.md` covering every locked dependency including OFL/UFL
+- **License and runtime documentation:** added deterministic third-party
+  notice generation and a checked-in `THIRD_PARTY_NOTICES.md` covering every
+  locked dependency including OFL/UFL
   font licenses and Unicode-3.0; release archives now include it and CI rejects
   stale notices. READMEs document the Windows `VCRUNTIME140.dll`/VC++
   redistributable requirement, Linux `libudev`/GPU/portal runtime expectations,
