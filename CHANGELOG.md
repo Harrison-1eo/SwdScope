@@ -6,6 +6,9 @@ All notable changes are documented here. This project follows semantic versionin
 
 ### Release-candidate hardening
 
+- Rework both READMEs into concise landing pages covering the common workflows
+  and hardware-safety boundaries. Low-level validation, timing, batching and
+  export implementation details are no longer duplicated there.
 - Canonicalize variable paths and tuning envelopes across desktop and MCP;
   explicit project memory maps are authoritative, large 64-bit bitfield values
   are written and verified exactly, and failed Mock writes are rejected instead
