@@ -49,7 +49,7 @@ rfd = "0.15"
 
 # Concurrency, math, serialization, CLI
 crossbeam-channel = "0.5"
-parking_lot = "0.12"
+parking_lot = "0.13"
 rustfft = "6.2"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
